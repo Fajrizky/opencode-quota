@@ -519,8 +519,6 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   // --- usage window state --------------------------------------------------------------------
 
-  var fromEditor = ctx.CreateEditor(firstOfMonthString());
-  var toEditor = ctx.CreateEditor(todayString());
   var win = {
     open: false,
     followRouted: true,
@@ -531,6 +529,10 @@ module.exports = plugin.defineWindow(function (ctx) {
     from: firstOfMonthString(),
     to: todayString(),
     providerId: undefined,
+    filterMenu: undefined,
+    dateError: undefined,
+    datePick: undefined,
+    pickMonth: undefined,
     breakdown: "model",
     modelKey: undefined,
     answered: undefined,
@@ -540,21 +542,6 @@ module.exports = plugin.defineWindow(function (ctx) {
     refreshing: false,
     usageRetries: 0,
   };
-
-  fromEditor.Changed.Connect(function (text) {
-    var value = String(text || "").trim();
-    if (win.from === value) return;
-    win.from = value;
-    if (win.view !== "limits" && win.range === "between" && win.scopeMode === "all") requestUsage();
-    else bump();
-  });
-  toEditor.Changed.Connect(function (text) {
-    var value = String(text || "").trim();
-    if (win.to === value) return;
-    win.to = value;
-    if (win.view !== "limits" && win.range === "between" && win.scopeMode === "all") requestUsage();
-    else bump();
-  });
 
   function usageQuestion() {
     var scope = win.scope || { directory: undefined, sessionID: undefined };
@@ -639,8 +626,10 @@ module.exports = plugin.defineWindow(function (ctx) {
       win.usageRetries = 0;
       win.from = firstOfMonthString();
       win.to = todayString();
-      fromEditor.SetText(win.from);
-      toEditor.SetText(win.to);
+      win.filterMenu = undefined;
+      win.dateError = undefined;
+      win.datePick = undefined;
+      win.pickMonth = undefined;
     } else {
       if (opts.view) win.view = opts.view;
       if (opts.scopeMode) win.scopeMode = opts.scopeMode;
@@ -676,6 +665,9 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickView(viewId) {
     win.view = viewId;
+    win.filterMenu = undefined;
+    win.dateError = undefined;
+    win.datePick = undefined;
     win.modelKey = undefined;
     if (viewId !== "limits") requestUsage();
     else bump();
@@ -683,6 +675,9 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickRange(range) {
     win.range = range;
+    win.filterMenu = undefined;
+    win.dateError = undefined;
+    win.datePick = undefined;
     win.modelKey = undefined;
     if (win.view === "limits") win.view = "cost";
     if (win.view !== "limits") requestUsage();
@@ -691,6 +686,9 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickScope(scopeMode) {
     win.scopeMode = scopeMode;
+    win.filterMenu = undefined;
+    win.dateError = undefined;
+    win.datePick = undefined;
     win.modelKey = undefined;
     if (win.view === "limits") win.view = "cost";
     if (win.view !== "limits") requestUsage();
@@ -699,8 +697,61 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickProvider(value) {
     win.providerId = value ? value : undefined;
+    win.filterMenu = undefined;
     win.modelKey = undefined;
     bump();
+  }
+
+  function toggleFilterMenu(name) {
+    win.filterMenu = win.filterMenu === name ? undefined : name;
+    win.dateError = undefined;
+    win.datePick = undefined;
+    bump();
+  }
+
+  function openDatePicker(field) {
+    var current = field === "from" ? win.from : win.to;
+    if (win.datePick === field) {
+      win.datePick = undefined;
+      bump();
+      return;
+    }
+    win.datePick = field;
+    win.pickMonth = current.slice(0, 7);
+    win.dateError = undefined;
+    bump();
+  }
+
+  function shiftMonth(monthText, delta) {
+    var parts = String(monthText || "").split("-");
+    var year = Number(parts[0]);
+    var month = Number(parts[1]);
+    if (!Number.isFinite(year) || !Number.isFinite(month)) return monthText;
+    var date = new Date(year, month - 1 + delta, 1);
+    return dateString(new Date(date.getFullYear(), date.getMonth(), 1)).slice(0, 7);
+  }
+
+  function daysInMonth(monthText) {
+    var parts = String(monthText || "").split("-");
+    var year = Number(parts[0]);
+    var month = Number(parts[1]);
+    if (!Number.isFinite(year) || !Number.isFinite(month)) return 31;
+    return new Date(year, month, 0).getDate();
+  }
+
+  function pickUsageDate(field, value) {
+    var nextFrom = field === "from" ? value : win.from;
+    var nextTo = field === "to" ? value : win.to;
+    win.datePick = undefined;
+    if (nextTo < nextFrom) {
+      win.dateError = t("range.badDates");
+      bump();
+      return;
+    }
+    win.dateError = undefined;
+    win.from = nextFrom;
+    win.to = nextTo;
+    requestUsage();
   }
 
   // --- settings page state -------------------------------------------------------------------
@@ -1428,19 +1479,64 @@ module.exports = plugin.defineWindow(function (ctx) {
     return { options: options, picked: exists || !providerId ? providerId : undefined };
   }
 
-  function headerSelect(key, label, value, options, onChange, disabled, width) {
+  function filterLabel(options, value) {
+    for (var i = 0; i < options.length; i++) {
+      if (options[i].value === value) return options[i].label;
+    }
+    return options.length > 0 ? options[0].label : value;
+  }
+
+  function headerFilter(key, label, value, options, open, onToggle, disabled, width) {
+    var props = {
+      key: key + "-trigger",
+      text: filterLabel(options, value) + " ▾",
+      size: "small",
+      variant: open ? "primary" : "outline",
+      pressed: open === true,
+      w: "full",
+      onPress: onToggle,
+    };
+    if (disabled) props.disabled = true;
     return ui.col({ gap: 2, w: width || 130 }, [
       ui.text(label, { size: 10, color: "text-weak", noWrap: true }),
-      ui.select({
-        key: key,
-        value: value,
-        options: options,
-        disabled: disabled === true,
-        onChange: function (event) {
-          onChange(event && event.value !== undefined ? event.value : "");
-        },
-      }),
+      ui.button(props),
     ]);
+  }
+
+  function filterOptionsPanel(key, label, options, current, onPick) {
+    var buttons = [];
+    for (var i = 0; i < options.length; i++) {
+      var option = options[i];
+      buttons.push(
+        ui.button({
+          key: "filter-" + key + "-" + (option.value || "all"),
+          text: option.label,
+          size: "small",
+          variant: option.value === current ? "primary" : "ghost",
+          pressed: option.value === current,
+          onPress: (function (value) {
+            return function () {
+              onPick(value);
+            };
+          })(option.value),
+        }),
+      );
+    }
+    return ui.col(
+      {
+        key: "filter-panel-" + key,
+        fill: "surface-1",
+        border: "border-weak",
+        radius: 8,
+        pad: 10,
+        gap: 6,
+        w: "full",
+      },
+      [
+        ui.text(label, { size: 10, weight: "semibold", color: "text-weak" }),
+        ui.row({ gap: 4, wrap: true, w: "full" }, buttons),
+      ],
+    );
   }
 
   function headerButton(view, label, pressed, onPress, options) {
@@ -1515,72 +1611,197 @@ module.exports = plugin.defineWindow(function (ctx) {
       }),
     ]);
     var controls = ui.row({ gap: 8, align: "end", wrap: true, w: "full" }, [
-      headerSelect(
+      headerFilter(
         "usage-provider",
         t("provider.filter"),
         providerInfo.picked || "",
         providerInfo.options,
-        function (value) {
-          pickProvider(value);
+        win.filterMenu === "provider",
+        function () {
+          toggleFilterMenu("provider");
         },
         false,
         160,
       ),
-      headerSelect(
+      headerFilter(
         "usage-scope",
         t("scope.label"),
         win.scopeMode,
         scopeOptions,
-        function (value) {
-          pickScope(value);
+        win.filterMenu === "scope",
+        function () {
+          toggleFilterMenu("scope");
         },
         false,
-        140,
+        150,
       ),
-      headerSelect(
+      headerFilter(
         "usage-range",
         t("range.label"),
         win.range,
         rangeOptions,
-        function (value) {
-          pickRange(value);
+        win.filterMenu === "range",
+        function () {
+          toggleFilterMenu("range");
         },
         win.scopeMode !== "all",
-        120,
+        130,
       ),
     ]);
     var rows = [titleRow, controls];
+    if (win.filterMenu === "provider") {
+      rows.push(
+        filterOptionsPanel(
+          "provider",
+          t("provider.filter"),
+          providerInfo.options,
+          providerInfo.picked || "",
+          function (value) {
+            pickProvider(value);
+          },
+        ),
+      );
+    } else if (win.filterMenu === "scope") {
+      rows.push(
+        filterOptionsPanel(
+          "scope",
+          t("scope.label"),
+          scopeOptions,
+          win.scopeMode,
+          function (value) {
+            pickScope(value);
+          },
+        ),
+      );
+    } else if (win.filterMenu === "range") {
+      rows.push(
+        filterOptionsPanel("range", t("range.label"), rangeOptions, win.range, function (value) {
+          pickRange(value);
+        }),
+      );
+    }
     var viewRow = ui.row({ gap: 4, align: "center", wrap: true }, viewButtons);
     rows.push(viewRow);
     if (win.view !== "limits" && win.scopeMode === "all" && win.range === "between") {
       rows.push(
         ui.row({ gap: 8, align: "center", wrap: true }, [
           ui.text(t("range.from"), { size: 11, color: "text-weak" }),
-          ui.field({
+          ui.button({
             key: "usage-from",
-            editor: fromEditor,
-            w: 120,
-            placeholder: "YYYY-MM-DD",
-            onSubmit: function (event) {
-              var value = event && event.text ? String(event.text) : fromEditor.Text();
-              win.from = value.trim();
-              requestUsage();
+            text: win.from,
+            size: "small",
+            variant: win.datePick === "from" ? "primary" : "outline",
+            pressed: win.datePick === "from",
+            onPress: function () {
+              openDatePicker("from");
             },
           }),
           ui.text(t("range.to"), { size: 11, color: "text-weak" }),
-          ui.field({
+          ui.button({
             key: "usage-to",
-            editor: toEditor,
-            w: 120,
-            placeholder: "YYYY-MM-DD",
-            onSubmit: function (event) {
-              var value = event && event.text ? String(event.text) : toEditor.Text();
-              win.to = value.trim();
-              requestUsage();
+            text: win.to,
+            size: "small",
+            variant: win.datePick === "to" ? "primary" : "outline",
+            pressed: win.datePick === "to",
+            onPress: function () {
+              openDatePicker("to");
             },
           }),
         ]),
       );
+      if (win.datePick) {
+        var monthText = win.pickMonth || (win.datePick === "from" ? win.from : win.to).slice(0, 7);
+        var dayButtons = [];
+        var totalDays = daysInMonth(monthText);
+        var selectedDay = win.datePick === "from" ? win.from : win.to;
+        for (var day = 1; day <= totalDays; day++) {
+          var dayText = day < 10 ? "0" + day : String(day);
+          var dayValue = monthText + "-" + dayText;
+          dayButtons.push(
+            ui.button({
+              key: "date-day-" + day,
+              text: String(day),
+              size: "small",
+              variant: selectedDay === dayValue ? "primary" : "ghost",
+              pressed: selectedDay === dayValue,
+              onPress: (function (field, value) {
+                return function () {
+                  pickUsageDate(field, value);
+                };
+              })(win.datePick, dayValue),
+            }),
+          );
+        }
+        rows.push(
+          ui.col(
+            {
+              key: "date-picker",
+              fill: "surface-1",
+              border: "border-weak",
+              radius: 8,
+              pad: 10,
+              gap: 6,
+              w: "full",
+            },
+            [
+              ui.row({ gap: 6, align: "center", w: "full" }, [
+                ui.button({
+                  key: "date-prev",
+                  text: "‹",
+                  size: "small",
+                  variant: "ghost",
+                  onPress: function () {
+                    win.pickMonth = shiftMonth(monthText, -1);
+                    bump();
+                  },
+                }),
+                ui.text(monthText, {
+                  key: "date-month",
+                  size: 12,
+                  weight: "semibold",
+                  color: "text-strong",
+                  grow: 1,
+                  textAlign: "center",
+                }),
+                ui.button({
+                  key: "date-next",
+                  text: "›",
+                  size: "small",
+                  variant: "ghost",
+                  onPress: function () {
+                    win.pickMonth = shiftMonth(monthText, 1);
+                    bump();
+                  },
+                }),
+              ]),
+              ui.row({ gap: 4, wrap: true, w: "full" }, dayButtons),
+              ui.row({ gap: 6, align: "center", wrap: true, w: "full" }, [
+                ui.button({
+                  key: "date-today",
+                  text: t("range.today"),
+                  size: "small",
+                  variant: "ghost",
+                  onPress: function () {
+                    pickUsageDate(win.datePick, todayString());
+                  },
+                }),
+                ui.button({
+                  key: "date-month-start",
+                  text: "1 " + monthText,
+                  size: "small",
+                  variant: "ghost",
+                  onPress: function () {
+                    pickUsageDate(win.datePick, monthText + "-01");
+                  },
+                }),
+              ]),
+            ],
+          ),
+        );
+      }
+    }
+    if (win.dateError) {
+      rows.push(ui.text(win.dateError, { size: 11, color: "status-danger", wrap: true }));
     }
     return ui.col({ px: 14, pt: 34, pb: 10, gap: 8, w: "full" }, rows);
   }
@@ -2423,6 +2644,14 @@ module.exports = plugin.defineWindow(function (ctx) {
         "|" +
         (win.providerId || "") +
         "|" +
+        (win.filterMenu || "") +
+        "|" +
+        (win.dateError || "") +
+        "|" +
+        (win.datePick || "") +
+        "|" +
+        (win.pickMonth || "") +
+        "|" +
         win.breakdown +
         "|" +
         (win.modelKey || "") +
@@ -2446,10 +2675,6 @@ module.exports = plugin.defineWindow(function (ctx) {
         (win.scope.directory || "") +
         "|" +
         (win.scope.sessionID || "") +
-        "|" +
-        fromEditor.Version() +
-        "|" +
-        toEditor.Version() +
         "|" +
         (props ? props.width : 0) +
         "|" +

@@ -1183,6 +1183,117 @@ describe("PsychoScript window half", () => {
     expect(fixture.calls.some((call) => call.method === "noticeList")).toBe(true);
   });
 
+  it("opens the usage filters, updates scope/range and edits between dates by prompt", async () => {
+    const fixture = harness();
+    const panel = fixture.find("panel");
+    panel?.render(fixture.view, {
+      sessionId: "s1",
+      directory: "/tmp/project",
+      active: true,
+      width: 320,
+      height: 600,
+    });
+    await fixture.settle();
+    fixture.find("command")?.run();
+    await fixture.settle();
+    const windowSpec = fixture.find("window");
+    const renderWindow = () =>
+      windowSpec?.render(fixture.view, {
+        id: "usage",
+        title: "OpenCode Quota",
+        focused: true,
+        width: 620,
+        height: 720,
+      });
+    let node = renderWindow();
+    const press = async (key: string) => {
+      const button = fixture
+        .findNodes(node, (candidate) => candidate.kind === "button" && candidate.props.key === key)
+        .at(0);
+      expect(button).toBeTruthy();
+      button?.props.onPress?.({});
+      await fixture.settle();
+      node = renderWindow();
+    };
+    await press("usage-view-cost");
+    expect(fixture.calls.filter((call) => call.method === "usage").at(-1)?.input).toEqual({
+      range: "7d",
+    });
+
+    await press("usage-scope-trigger");
+    expect(
+      fixture
+        .findNodes(node, (candidate) => candidate.kind === "button")
+        .map((candidate) => candidate.props.key),
+    ).toEqual(expect.arrayContaining(["filter-scope-session", "filter-scope-tree"]));
+    await press("filter-scope-session");
+    expect(fixture.calls.filter((call) => call.method === "usage").at(-1)?.input).toEqual({
+      range: "session",
+      sessionID: "s1",
+      subagents: false,
+    });
+    expect(fixture.collectText(node).some((entry) => entry.includes("This session"))).toBe(true);
+
+    await press("usage-scope-trigger");
+    await press("filter-scope-all");
+    await press("usage-range-trigger");
+    await press("filter-range-between");
+    const betweenCall = fixture.calls.filter((call) => call.method === "usage").at(-1)
+      ?.input as any;
+    expect(betweenCall).toMatchObject({ range: "between" });
+    expect(typeof betweenCall.from).toBe("string");
+    expect(typeof betweenCall.to).toBe("string");
+
+    await press("usage-provider-trigger");
+    expect(
+      fixture
+        .findNodes(node, (candidate) => candidate.kind === "button")
+        .map((candidate) => candidate.props.key),
+    ).toEqual(expect.arrayContaining(["filter-provider-all", "filter-provider-anthropic"]));
+    await press("filter-provider-anthropic");
+    expect(
+      fixture
+        .findNodes(
+          node,
+          (candidate) =>
+            candidate.kind === "button" && candidate.props.key === "usage-provider-trigger",
+        )
+        .at(0)?.props.text,
+    ).toBe("Anthropic (Claude) ▾");
+
+    const pad = (value: number) => String(value).padStart(2, "0");
+    const monthOf = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}`;
+    const now = new Date();
+    const prevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevMonthText = monthOf(prevMonth);
+    await press("usage-from");
+    expect(fixture.collectText(node)).toContain(monthOf(now));
+    await press("date-prev");
+    expect(fixture.collectText(node)).toContain(prevMonthText);
+    await press("date-day-15");
+    const editedInput = fixture.calls.filter((call) => call.method === "usage").at(-1)
+      ?.input as any;
+    expect(editedInput?.from).toBe(`${prevMonthText}-15`);
+    expect(fixture.collectText(node).some((text) => text.includes("Pick two dates"))).toBe(false);
+
+    const beforeInvalid = fixture.calls.filter((call) => call.method === "usage").length;
+    await press("usage-to");
+    await press("date-prev");
+    await press("date-day-1");
+    expect(fixture.collectText(node)).toEqual(
+      expect.arrayContaining(["Pick two dates, the first on or before the second."]),
+    );
+    expect(fixture.calls.filter((call) => call.method === "usage")).toHaveLength(beforeInvalid);
+    await press("usage-to");
+    const currentMonthText = monthOf(now);
+    const currentPickerMonth = fixture.collectText(node).includes(currentMonthText);
+    if (!currentPickerMonth) await press("date-next");
+    await press("date-day-20");
+    expect((fixture.calls.filter((call) => call.method === "usage").at(-1)?.input as any)?.to).toBe(
+      `${currentMonthText}-20`,
+    );
+  });
+
   it("shows turn, all-fail, question and compaction toasts once per state", async () => {
     const fixture = harness();
     const panel = fixture.find("panel");
