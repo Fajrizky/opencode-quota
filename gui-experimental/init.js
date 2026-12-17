@@ -20,6 +20,7 @@
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const model = require("./gui-model");
+const settingsModule = require("./gui-settings");
 
 const QUOTA_RPC_ID = "slkiser.opencode-quota";
 const POLL_SECONDS = 60;
@@ -53,94 +54,6 @@ const USAGE_SERIES_TOKENS = [
   "status-danger",
   "text-weak",
 ];
-const SETTINGS_SECTIONS = [
-  {
-    title: "section.places",
-    description: "section.places.description",
-    keys: ["sidebar.show", "collapsed.show", "statusLine.show", "toast.show"],
-  },
-  {
-    title: "section.sidebar",
-    description: "section.sidebar.description",
-    keys: ["sidebar.sessionTokens", "sidebar.runsOut"],
-  },
-  {
-    title: "section.collapsed",
-    description: "section.collapsed.description",
-    keys: ["collapsed.runsOut"],
-  },
-  {
-    title: "section.statusLine",
-    description: "section.statusLine.description",
-    keys: [
-      "statusLine.withSidePanel",
-      "statusLine.composerPill",
-      "statusLine.home",
-      "statusLine.detail",
-      "statusLine.runsOut",
-      "statusLine.autoScrollSeconds",
-    ],
-  },
-  {
-    title: "section.toast",
-    description: "section.toast.description",
-    keys: [
-      "toast.afterReply",
-      "toast.afterQuestion",
-      "toast.afterCompaction",
-      "toast.whenAllFail",
-      "toast.resetNotice",
-      "toast.layout",
-      "toast.seconds",
-      "toast.sessionTokens",
-      "toast.runsOut",
-    ],
-  },
-  {
-    title: "section.colors",
-    description: "section.colors.description",
-    keys: [
-      "colors.good",
-      "colors.warning",
-      "colors.low",
-      "colors.empty",
-      "colors.levelBy",
-      "colors.warningBelow",
-      "colors.lowBelow",
-      "colors.title",
-      "colors.provider",
-      "colors.account",
-      "colors.label",
-      "colors.percent",
-      "colors.reset",
-      "colors.value",
-      "colors.error",
-      "colors.statusName",
-      "colors.separator",
-      "colors.arrows",
-    ],
-  },
-  {
-    title: "section.layout",
-    description: "section.layout.description",
-    keys: ["layout.evenUse", "layout.providerGap", "layout.separator"],
-  },
-  {
-    title: "section.words",
-    description: "section.words.description",
-    keys: [
-      "words.percent",
-      "words.reset",
-      "words.resetDecimals",
-      "words.rowNames",
-      "words.detail",
-      "words.onlyCurrentModel",
-      "words.sessionTokens",
-    ],
-  },
-];
-const COLOR_CHOICES = ["text", "muted", "accent", "green", "yellow", "red", "blue", "bar"];
-
 function errorMessage(error) {
   if (!error) return "Unknown error";
   if (typeof error === "string") return error;
@@ -176,10 +89,6 @@ function todayString() {
 
 function hasOwn(object, key) {
   return !!object && Object.prototype.hasOwnProperty.call(object, key);
-}
-
-function isFiniteNumber(value) {
-  return typeof value === "number" && Number.isFinite(value);
 }
 
 function tokenMap(choice, role) {
@@ -229,25 +138,10 @@ function roleColor(settings, role, percent, paceLevel) {
   return mappedColor(choice, role);
 }
 
-function choiceLabel(t, key, value) {
-  var full = "choice." + key + "." + value;
-  if (t.has(full)) return t.text(full);
-  return String(value);
-}
-
-function humanizeKey(key) {
-  return key
-    .split(".")
-    .slice(-1)[0]
-    .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .replace(/(^|\s)([a-z])/g, function (match, before, letter) {
-      return before + letter.toUpperCase();
-    });
-}
-
 module.exports = plugin.defineWindow(function (ctx) {
   const Server = ctx.GetService("Server");
   const Sessions = ctx.GetService("Sessions");
+  const Tabs = ctx.GetService("Tabs");
   const Windows = ctx.GetService("Windows");
   const Toast = ctx.GetService("Toast");
   const Layout = ctx.GetService("Layout");
@@ -271,6 +165,10 @@ module.exports = plugin.defineWindow(function (ctx) {
   let stripLastAdvanceMs = startedAtMs;
   const seenNotices = new Set();
   const entries = new Map();
+  const allFailShown = new Set();
+  const questionToolCalls = new Set();
+  const pendingResetNotices = [];
+  let turnsRunning = 0;
   let panelContrib;
   const panelOpen = Store.Value(PANEL_STORE, true);
   panelOpen.Changed.Connect(function () {
@@ -292,8 +190,27 @@ module.exports = plugin.defineWindow(function (ctx) {
     return { directory: session.directory, sessionID: session.id };
   }
 
+  function activeLocalTab() {
+    if (!Tabs || typeof Tabs.List !== "function") return undefined;
+    try {
+      var tabs = Tabs.List();
+      if (!Array.isArray(tabs)) return undefined;
+      for (var i = 0; i < tabs.length; i++) {
+        var tab = tabs[i];
+        if (!tab || !tab.active || tab.kind !== "session") continue;
+        if (!tab.sessionId || tab.server !== "local") continue;
+        return { id: tab.sessionId, directory: tab.directory, serverId: "local" };
+      }
+    } catch {}
+    return undefined;
+  }
+
   function routedScope() {
-    return scopeOfSession(Sessions.Routed());
+    var routed = Sessions.Routed();
+    if (routed && sessionOnOwnServer(routed)) return scopeOfSession(routed);
+    var tab = activeLocalTab();
+    if (tab) return { directory: tab.directory, sessionID: tab.id };
+    return { directory: undefined, sessionID: undefined };
   }
 
   function scopeFromProps(props) {
@@ -309,6 +226,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (routed && sessionOnOwnServer(routed)) {
       return { directory: routed.directory, sessionID: routed.id, local: true };
     }
+    var tab = activeLocalTab();
+    if (tab) return { directory: tab.directory, sessionID: tab.id, local: true };
     return { directory: undefined, sessionID: undefined, local: !routed };
   }
 
@@ -354,25 +273,38 @@ module.exports = plugin.defineWindow(function (ctx) {
     return true;
   }
 
+  function showResetNotice(notice, snapshot) {
+    var display = model.settingsOf(snapshot);
+    if (!model.wantsResetNotice(display, notice)) return;
+    var message = model.resetMessage(notice, snapshot, display, Date.now());
+    if (!message) return;
+    Toast.Show({
+      title: t("toast.resetTitle"),
+      description: message,
+      variant: "success",
+      duration: Math.max(1, display.toast.seconds),
+    });
+  }
+
+  function flushPendingResets() {
+    if (turnsRunning > 0 || pendingResetNotices.length === 0) return;
+    var queued = pendingResetNotices.splice(0);
+    for (var i = 0; i < queued.length; i++) showResetNotice(queued[i].notice, queued[i].snapshot);
+  }
+
   function announceResets(snapshot) {
     if (!snapshot || !Array.isArray(snapshot.resetNotices) || snapshot.resetNotices.length === 0)
       return;
-    var display = model.settingsOf(snapshot);
-    var now = Date.now();
     for (var i = 0; i < snapshot.resetNotices.length; i++) {
       var notice = snapshot.resetNotices[i];
       if (!notice || !notice.id || seenNotices.has(notice.id)) continue;
       seenNotices.add(notice.id);
       if (typeof notice.atMs === "number" && notice.atMs < startedAtMs) continue;
-      if (!model.wantsResetNotice(display, notice)) continue;
-      var message = model.resetMessage(notice, snapshot, display, now);
-      if (!message) continue;
-      Toast.Show({
-        title: t("toast.resetTitle"),
-        description: message,
-        variant: "success",
-        duration: display.toast.seconds,
-      });
+      if (turnsRunning > 0) {
+        pendingResetNotices.push({ notice: notice, snapshot: snapshot });
+        continue;
+      }
+      showResetNotice(notice, snapshot);
     }
   }
 
@@ -482,6 +414,109 @@ module.exports = plugin.defineWindow(function (ctx) {
     });
   }
 
+  // --- toast and session event helpers ------------------------------------------------------
+
+  function sessionEventDirectory(sessionID, event) {
+    var session = Sessions.Get(sessionID);
+    if (session) {
+      if (!sessionOnOwnServer(session) || session.parentId) return null;
+      return session.directory;
+    }
+    var directory = event && event.location && event.location.directory;
+    return typeof directory === "string" ? directory : undefined;
+  }
+
+  async function refreshForTurn(entry) {
+    entry.seq += 1;
+    var seq = entry.seq;
+    entry.loading = true;
+    var input = { reason: "turn" };
+    if (entry.sessionID) input.sessionID = entry.sessionID;
+    try {
+      var out = await callRpc("refresh", input, entry.directory);
+      if (seq !== entry.seq) return entry.snapshot;
+      entry.loading = false;
+      entry.loaded = true;
+      entry.failure = undefined;
+      entry.failureTag = undefined;
+      entry.failureType = undefined;
+      entry.retries = 0;
+      if (out && out.snapshot) applySnapshot(entry, out.snapshot);
+      bump();
+      return out && out.snapshot ? out.snapshot : entry.snapshot;
+    } catch {
+      if (seq === entry.seq) {
+        entry.loading = false;
+        bump();
+      }
+      return entry.snapshot;
+    }
+  }
+
+  function wantsTurnToast(settings, trigger, anyLow) {
+    if (trigger === "reply") {
+      return (
+        settings.toast.afterReply === "always" || (settings.toast.afterReply === "low" && anyLow)
+      );
+    }
+    if (trigger === "question") return settings.toast.afterQuestion;
+    if (trigger === "compaction") return settings.toast.afterCompaction;
+    return false;
+  }
+
+  function showQuotaToast(lines, settings, variant) {
+    if (lines.length === 0) return;
+    Toast.Show({
+      title: t("toast.title"),
+      description: lines.join("\n"),
+      variant: variant || "default",
+      icon: "status",
+      duration: Math.max(1, settings.toast.seconds),
+    });
+  }
+
+  async function handleTurn(trigger, sessionID, event) {
+    if (!sessionID) return;
+    var directory = sessionEventDirectory(sessionID, event);
+    if (directory === null) return;
+    var entry = entryFor(directory, sessionID);
+    turnsRunning += 1;
+    try {
+      var snapshot = await refreshForTurn(entry);
+      if (!snapshot) return;
+      var settings = model.settingsOf(snapshot);
+      if (!settings.toast.show) return;
+      var allFail = model.allProvidersFailed(snapshot);
+      if (!allFail) allFailShown.delete(entry.key);
+      var now = Date.now();
+      if (wantsTurnToast(settings, trigger, model.toastAnyLow(snapshot, settings))) {
+        showQuotaToast(model.toastLines(snapshot, settings, now), settings, "default");
+        return;
+      }
+      if (allFail && settings.toast.whenAllFail && !allFailShown.has(entry.key)) {
+        allFailShown.add(entry.key);
+        showQuotaToast(model.allFailLines(snapshot, now), settings, "error");
+      }
+    } finally {
+      turnsRunning -= 1;
+      flushPendingResets();
+    }
+  }
+
+  function eventPayload(event) {
+    var payload = event && event.data;
+    if (
+      payload &&
+      typeof payload === "object" &&
+      payload.sessionID === undefined &&
+      payload.data &&
+      typeof payload.data === "object"
+    ) {
+      payload = payload.data;
+    }
+    return payload && typeof payload === "object" ? payload : {};
+  }
+
   // --- usage window state --------------------------------------------------------------------
 
   var fromEditor = ctx.CreateEditor(firstOfMonthString());
@@ -497,6 +532,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     to: todayString(),
     providerId: undefined,
     breakdown: "model",
+    modelKey: undefined,
     answered: undefined,
     loading: false,
     error: undefined,
@@ -504,6 +540,21 @@ module.exports = plugin.defineWindow(function (ctx) {
     refreshing: false,
     usageRetries: 0,
   };
+
+  fromEditor.Changed.Connect(function (text) {
+    var value = String(text || "").trim();
+    if (win.from === value) return;
+    win.from = value;
+    if (win.view !== "limits" && win.range === "between" && win.scopeMode === "all") requestUsage();
+    else bump();
+  });
+  toEditor.Changed.Connect(function (text) {
+    var value = String(text || "").trim();
+    if (win.to === value) return;
+    win.to = value;
+    if (win.view !== "limits" && win.range === "between" && win.scopeMode === "all") requestUsage();
+    else bump();
+  });
 
   function usageQuestion() {
     var scope = win.scope || { directory: undefined, sessionID: undefined };
@@ -579,6 +630,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       win.range = "7d";
       win.providerId = undefined;
       win.breakdown = "model";
+      win.modelKey = undefined;
       win.answered = undefined;
       win.error = undefined;
       win.loading = false;
@@ -624,12 +676,14 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickView(viewId) {
     win.view = viewId;
+    win.modelKey = undefined;
     if (viewId !== "limits") requestUsage();
     else bump();
   }
 
   function pickRange(range) {
     win.range = range;
+    win.modelKey = undefined;
     if (win.view === "limits") win.view = "cost";
     if (win.view !== "limits") requestUsage();
     else bump();
@@ -637,6 +691,7 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickScope(scopeMode) {
     win.scopeMode = scopeMode;
+    win.modelKey = undefined;
     if (win.view === "limits") win.view = "cost";
     if (win.view !== "limits") requestUsage();
     else bump();
@@ -644,187 +699,42 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   function pickProvider(value) {
     win.providerId = value ? value : undefined;
+    win.modelKey = undefined;
     bump();
   }
 
   // --- settings page state -------------------------------------------------------------------
 
-  var settingsState = {
-    loaded: false,
-    loading: false,
-    error: undefined,
-    errorKind: undefined,
-    retries: 0,
-    rules: {},
-    path: "",
-    values: {},
-    fromFile: [],
-    providers: [],
-    custom: [],
-    draft: {},
-    saving: false,
-    saveError: undefined,
-    savedAt: 0,
-    loadSeq: 0,
-  };
-
-  async function loadSettings(force) {
-    if (settingsState.loading) return;
-    if (settingsState.loaded && !force) return;
-    if (force) settingsState.retries = 0;
-    settingsState.loading = true;
-    settingsState.error = undefined;
-    settingsState.errorKind = undefined;
-    settingsState.loadSeq += 1;
-    var seq = settingsState.loadSeq;
-    var directory = routedScope().directory;
-    bump();
-    try {
-      var client = await callRpc("settings", {}, directory);
-      var schema = await callRpc("settingsSchema", {}, directory);
-      if (seq !== settingsState.loadSeq) return;
-      settingsState.values = client && client.values ? client.values : {};
-      settingsState.fromFile = client && client.fromFile ? client.fromFile : [];
-      settingsState.providers = client && client.providers ? client.providers : [];
-      settingsState.custom = client && client.custom ? client.custom : [];
-      settingsState.rules = schema && schema.rules ? schema.rules : {};
-      settingsState.path = schema && schema.path ? schema.path : "";
-      settingsState.loaded = true;
-      settingsState.loading = false;
-      settingsState.error = undefined;
-      settingsState.errorKind = undefined;
-      settingsState.retries = 0;
+  const settingsController = settingsModule.createSettingsController(ctx, {
+    t: t,
+    notify: bump,
+    version: function () {
+      return changed.Version();
+    },
+    rpcId: QUOTA_RPC_ID,
+    directory: function () {
+      return routedScope().directory;
+    },
+    sessionID: function () {
+      return routedScope().sessionID;
+    },
+    snapshot: function () {
+      var scope = routedScope();
+      var entry = entries.get(scopeKey(scope.directory, scope.sessionID));
+      return entry ? entry.snapshot : undefined;
+    },
+    reloadAfterSettingsChange: reloadAfterSettingsChange,
+    defaultValue: function (key) {
+      return model.settingsDefaults[key];
+    },
+    isPanelOpen: function () {
+      return panelOpen.Get() !== false;
+    },
+    setPanelOpen: function (open) {
+      panelOpen.Set(open === true);
       bump();
-    } catch (error) {
-      if (seq !== settingsState.loadSeq) return;
-      settingsState.loading = false;
-      settingsState.error = errorMessage(error);
-      var status = error && error.status;
-      var unavailable =
-        (error && error.type === "rpc.unavailable") ||
-        status === 400 ||
-        settingsState.error.indexOf("RPC is unavailable") >= 0;
-      settingsState.errorKind = unavailable ? "unavailable" : "error";
-      if (unavailable && settingsState.retries < 6) {
-        settingsState.retries += 1;
-        task.delay(Math.min(8, settingsState.retries * 1.5), function () {
-          if (!settingsState.loaded && seq === settingsState.loadSeq) {
-            settingsState.error = undefined;
-            settingsState.errorKind = undefined;
-            loadSettings(false);
-          }
-        });
-      }
-      bump();
-    }
-  }
-
-  function ruleDefault(key) {
-    var rule = settingsState.rules[key];
-    if (rule && rule.default !== undefined) return rule.default;
-    return model.settingsDefaults[key];
-  }
-
-  function serverSetting(key) {
-    if (hasOwn(settingsState.values, key) && settingsState.values[key] !== undefined) {
-      return settingsState.values[key];
-    }
-    return ruleDefault(key);
-  }
-
-  function currentSetting(key) {
-    if (hasOwn(settingsState.draft, key)) {
-      var draftValue = settingsState.draft[key];
-      return draftValue === null ? ruleDefault(key) : draftValue;
-    }
-    return serverSetting(key);
-  }
-
-  function setDraft(key, value) {
-    var current = serverSetting(key);
-    if (value === current) {
-      delete settingsState.draft[key];
-    } else {
-      settingsState.draft[key] = value;
-    }
-    bump();
-  }
-
-  function resetDraftKey(key) {
-    settingsState.draft[key] = null;
-    bump();
-  }
-
-  function resetDraftSection(keys) {
-    for (var i = 0; i < keys.length; i++) settingsState.draft[keys[i]] = null;
-    bump();
-  }
-
-  function discardDraft() {
-    settingsState.draft = {};
-    settingsState.saveError = undefined;
-    bump();
-  }
-
-  function nestedSettingsPatch(draft) {
-    var patch = {};
-    var keys = Object.keys(draft);
-    for (var i = 0; i < keys.length; i++) {
-      var key = keys[i];
-      var parts = key.split(".");
-      var target = patch;
-      for (var p = 0; p < parts.length - 1; p++) {
-        var part = parts[p];
-        if (!target[part] || typeof target[part] !== "object" || Array.isArray(target[part])) {
-          target[part] = {};
-        }
-        target = target[part];
-      }
-      target[parts[parts.length - 1]] = draft[key];
-    }
-    return patch;
-  }
-
-  async function saveSettingsPage() {
-    if (settingsState.saving) return;
-    var keys = Object.keys(settingsState.draft);
-    if (keys.length === 0) return;
-    settingsState.saving = true;
-    settingsState.saveError = undefined;
-    bump();
-    try {
-      var directory = routedScope().directory;
-      var out = await callRpc(
-        "saveSettings",
-        { patch: nestedSettingsPatch(settingsState.draft) },
-        directory,
-      );
-      if (!out || !out.ok) {
-        var text = "";
-        var issues = out && out.issues ? out.issues : [];
-        for (var i = 0; i < issues.length; i++) {
-          var issue = issues[i];
-          var key = issue.key && issue.key.charAt(0) !== "$" ? issue.key + ": " : "";
-          if (text) text += "; ";
-          text += key + (issue.message || "");
-        }
-        settingsState.saving = false;
-        settingsState.saveError = t("settings.saveFailed", { message: text || "Unknown error" });
-        bump();
-        return;
-      }
-      settingsState.draft = {};
-      settingsState.saving = false;
-      settingsState.savedAt = Date.now();
-      await loadSettings(true);
-      reloadAfterSettingsChange();
-      bump();
-    } catch (error) {
-      settingsState.saving = false;
-      settingsState.saveError = t("settings.saveFailed", { message: errorMessage(error) });
-      bump();
-    }
-  }
+    },
+  });
 
   // --- UI building blocks --------------------------------------------------------------------
 
@@ -1198,7 +1108,10 @@ module.exports = plugin.defineWindow(function (ctx) {
         }),
       ],
     );
-    return ui.col({ pad: 10, gap: 6, fill: "bg-base" }, [titleRow, ui.col({ gap: 0 }, body)]);
+    return ui.col(
+      { pad: 10, gap: 6, fill: "bg-base", w: "full", h: "full", shrink: true, scrollY: true },
+      [titleRow, ui.col({ gap: 0 }, body)],
+    );
   }
 
   // --- titlebar pill -------------------------------------------------------------------------
@@ -1237,10 +1150,18 @@ module.exports = plugin.defineWindow(function (ctx) {
   // --- composer pill -------------------------------------------------------------------------
 
   function composerView(props) {
-    var session = props && props.sessionId ? Sessions.Get(props.sessionId) : undefined;
+    var tab = activeLocalTab();
+    var sessionId = props && props.sessionId ? props.sessionId : tab ? tab.id : undefined;
+    if (!sessionId) return null;
+    var session = Sessions.Get(sessionId);
     if (session && !sessionOnOwnServer(session)) return null;
-    if (!props || !props.sessionId) return null;
-    var scope = scopeFromProps(props);
+    var scope = scopeFromProps({
+      sessionId: sessionId,
+      directory:
+        (props && props.directory) ||
+        (session ? session.directory : undefined) ||
+        (tab ? tab.directory : undefined),
+    });
     if (!scope.local) return null;
     var entry = entryFor(scope.directory, scope.sessionID);
     ensureLoaded(entry);
@@ -1855,6 +1776,73 @@ module.exports = plugin.defineWindow(function (ctx) {
     return t(RANGE_KEYS[answered.range] || "range.7d");
   }
 
+  function renderModelDetail(view, detail, mode) {
+    var modelRow = detail.model;
+    var cacheText = detail.cache ? detail.cache.text + (detail.cache.low ? " ⚠" : "") : "—";
+    var perMillion =
+      detail.perMillionUsd !== undefined ? model.formatUsd(detail.perMillionUsd) : "—";
+    var metrics = [
+      [
+        t("model.cost"),
+        modelRow.priced === false ? t("usage.noPrice") : model.formatUsd(modelRow.costUsd),
+      ],
+      [t("model.tokens"), model.formatTokens(modelRow.tokens)],
+      [t("model.perMillion"), perMillion],
+      [t("model.cacheHit"), cacheText],
+      [t("limits.input"), model.formatTokens(detail.tokensByType.input || 0)],
+      [t("limits.cached"), model.formatTokens(detail.tokensByType.cacheRead || 0)],
+      [t("usage.type.cacheWrite"), model.formatTokens(detail.tokensByType.cacheWrite || 0)],
+      [t("limits.output"), model.formatTokens(detail.tokensByType.output || 0)],
+    ];
+    var metricNodes = [];
+    for (var i = 0; i < metrics.length; i++) {
+      metricNodes.push(usageMetricRow(metrics[i][0], metrics[i][1]));
+    }
+    return ui.col(
+      {
+        key: "model-detail",
+        fill: "surface-1",
+        border: "border-weak",
+        radius: 8,
+        pad: 12,
+        gap: 6,
+        w: "full",
+      },
+      [
+        ui.row({ key: "model-head", w: "full", align: "center", gap: 8 }, [
+          ui.col({ key: "model-title", gap: 2, grow: 1 }, [
+            ui.text(detail.providerName + " · " + detail.name, {
+              key: "title",
+              size: 12,
+              weight: "semibold",
+              color: "text-strong",
+              truncate: true,
+            }),
+            ui.text(
+              t("model.share", {
+                provider: detail.providerName,
+                share: model.formatShare(detail.share),
+                what: mode === "cost" ? t("model.what.cost") : t("model.what.tokens"),
+              }),
+              { key: "share", size: 11, color: "text-weak" },
+            ),
+          ]),
+          ui.button({
+            key: "model-close",
+            text: t("model.close"),
+            size: "small",
+            variant: "ghost",
+            onPress: function () {
+              win.modelKey = undefined;
+              bump();
+            },
+          }),
+        ]),
+        ui.col({ key: "model-metrics", gap: 0, w: "full" }, metricNodes),
+      ],
+    );
+  }
+
   function usageReportNode(view, report, mode, providerId, answered, snapshot) {
     var reportView = model.usageView(report, mode, providerId, snapshot);
     var cost = mode === "cost";
@@ -2004,14 +1992,26 @@ module.exports = plugin.defineWindow(function (ctx) {
           dayRows.push(
             ui.row({ gap: 8, align: "center", w: "full", py: 1 }, [
               ui.text(chart.dates[d], { size: 10, color: "text-weak", w: 78, noWrap: true }),
-              ui.box({ grow: 1, h: 6, fill: "surface-3", radius: 3 }, [
-                ui.box({
-                  h: 6,
-                  w: Math.max(1, Math.round((dayTotal / chartMax) * 100)) + "%",
-                  fill: "accent",
-                  radius: 3,
-                }),
-              ]),
+              ui.row(
+                { grow: 1, h: 6, fill: "surface-3", radius: 3, gap: 0 },
+                (function () {
+                  var segments = [];
+                  for (var seg = 0; seg < chart.series.length; seg++) {
+                    var value = chart.series[seg].values[d] || 0;
+                    if (value <= 0) continue;
+                    segments.push(
+                      ui.box({
+                        key: "seg-" + d + "-" + seg,
+                        h: 6,
+                        w: Math.max(0.5, (value / chartMax) * 100) + "%",
+                        fill: USAGE_SERIES_TOKENS[chart.series[seg].color] || "accent",
+                        radius: 0,
+                      }),
+                    );
+                  }
+                  return segments;
+                })(),
+              ),
               ui.text(formatValue(dayTotal), {
                 size: 10,
                 color: "text-weak",
@@ -2051,6 +2051,7 @@ module.exports = plugin.defineWindow(function (ctx) {
           (function (picked) {
             return function () {
               win.breakdown = picked;
+              win.modelKey = undefined;
               bump();
             };
           })(BREAKDOWNS[b]),
@@ -2126,7 +2127,21 @@ module.exports = plugin.defineWindow(function (ctx) {
           }),
         );
       }
-      rowNodes.push(ui.row({ gap: 6, align: "center", w: "full", py: 2 }, rowChildren));
+      var rowProps = { gap: 6, align: "center", w: "full", py: 2 };
+      if (win.breakdown === "model") {
+        rowProps.role = "button";
+        rowProps.label = entryRow.name;
+        rowProps.hover = "surface-hover";
+        rowProps.press = "surface-press";
+        rowProps.selected = win.modelKey === entryRow.key;
+        rowProps.onPress = (function (key) {
+          return function () {
+            win.modelKey = win.modelKey === key ? undefined : key;
+            bump();
+          };
+        })(entryRow.key);
+      }
+      rowNodes.push(ui.row(rowProps, rowChildren));
     }
     if (rowNodes.length === 0) {
       rowNodes.push(ui.text(t("usage.empty"), { size: 12, color: "text-weak", py: 4 }));
@@ -2145,6 +2160,10 @@ module.exports = plugin.defineWindow(function (ctx) {
         ui.col({ gap: 0, w: "full" }, rowNodes),
       ]),
     );
+    if (win.breakdown === "model" && win.modelKey) {
+      var modelInfo = model.modelDetail(report, mode, win.modelKey, providerId, snapshot);
+      if (modelInfo) nodes.push(renderModelDetail(view, modelInfo, mode));
+    }
     return ui.col({ pad: 14, gap: 10, w: "full" }, nodes);
   }
 
@@ -2244,340 +2263,11 @@ module.exports = plugin.defineWindow(function (ctx) {
     var entry = entryFor(scope.directory, scope.sessionID);
     var snapshot = entry.snapshot;
     var report = win.answered ? win.answered.report : undefined;
-    return ui.col({ w: "full", h: "full", fill: "bg-base" }, [
+    return ui.col({ w: "full", h: "full", fill: "bg-base", scrollY: true }, [
       renderHeader(view, snapshot, report),
       ui.divider(),
-      ui.box({ grow: 1, scrollY: true, w: "full" }, [usageWindowBody(view)]),
+      usageWindowBody(view),
     ]);
-  }
-
-  // --- settings page -------------------------------------------------------------------------
-
-  function settingsDescription(key) {
-    var descKey = "setting." + key + ".description";
-    if (t.has(descKey)) return t(descKey);
-    return undefined;
-  }
-
-  function settingTitle(key) {
-    var titleKey = "setting." + key;
-    if (t.has(titleKey)) return t(titleKey);
-    return humanizeKey(key);
-  }
-
-  function numberStep(key, rule) {
-    if (key === "colors.warningBelow" || key === "colors.lowBelow") return 5;
-    if (key === "statusLine.autoScrollSeconds") return 5;
-    if (key === "layout.providerGap") return 1;
-    if (key === "words.resetDecimals") return 1;
-    return rule && rule.integer ? 1 : 1;
-  }
-
-  function numberBounds(rule) {
-    var min;
-    var max;
-    if (rule && rule.above !== undefined) min = rule.above + (rule.integer ? 1 : 0.1);
-    else if (rule && rule.min !== undefined) min = rule.min;
-    else min = undefined;
-    if (rule && rule.max !== undefined) max = rule.max;
-    return { min: min, max: max };
-  }
-
-  function settingControl(view, key, rule) {
-    var current = currentSetting(key);
-    if (!rule) return ui.text("—", { size: 12, color: "text-weak" });
-    if (rule.kind === "boolean") {
-      return ui.switch({
-        key: "quota-setting-" + key,
-        checked: current === true,
-        onChange: function (event) {
-          setDraft(key, event && event.checked === true);
-        },
-      });
-    }
-    if (rule.kind === "choice") {
-      var options = [];
-      var values = rule.values || [];
-      for (var i = 0; i < values.length; i++) {
-        options.push({
-          value: values[i],
-          label: choiceLabel(t, key, values[i]),
-        });
-      }
-      return ui.select({
-        key: "quota-setting-" + key,
-        value: current === undefined ? "" : String(current),
-        options: options,
-        onChange: function (event) {
-          setDraft(key, event ? event.value : "");
-        },
-      });
-    }
-    if (rule.kind === "color") {
-      var colorOptions = [{ value: "", label: t("settings.default") }];
-      for (var c = 0; c < COLOR_CHOICES.length; c++) {
-        colorOptions.push({ value: COLOR_CHOICES[c], label: COLOR_CHOICES[c] });
-      }
-      if (typeof current === "string" && current && COLOR_CHOICES.indexOf(current) < 0) {
-        colorOptions.push({ value: current, label: current });
-      }
-      return ui.select({
-        key: "quota-setting-" + key,
-        value: current === undefined ? "" : String(current),
-        options: colorOptions,
-        onChange: function (event) {
-          var value = event ? event.value : "";
-          if (value === "") resetDraftKey(key);
-          else setDraft(key, value);
-        },
-      });
-    }
-    if (rule.kind === "number") {
-      var step = numberStep(key, rule);
-      var bounds = numberBounds(rule);
-      var value = isFiniteNumber(current) ? current : rule.default || 0;
-      var decimals = rule.integer ? 0 : 1;
-      var display = value.toFixed(decimals);
-      return ui.row({ gap: 4, align: "center" }, [
-        ui.button({
-          key: "quota-setting-" + key + "-minus",
-          text: "−",
-          size: "small",
-          variant: "ghost",
-          onPress: function () {
-            var next = value - step;
-            if (bounds.min !== undefined && next < bounds.min) next = bounds.min;
-            if (bounds.max !== undefined && next > bounds.max) next = bounds.max;
-            setDraft(key, next);
-          },
-        }),
-        ui.text(display, {
-          size: 12,
-          color: "text-base",
-          w: 48,
-          textAlign: "center",
-          tabular: true,
-        }),
-        ui.button({
-          key: "quota-setting-" + key + "-plus",
-          text: "+",
-          size: "small",
-          variant: "ghost",
-          onPress: function () {
-            var next = value + step;
-            if (bounds.min !== undefined && next < bounds.min) next = bounds.min;
-            if (bounds.max !== undefined && next > bounds.max) next = bounds.max;
-            setDraft(key, next);
-          },
-        }),
-      ]);
-    }
-    if (rule.kind === "separator") {
-      var choices = [" · ", " | ", " • ", "  ", ""];
-      var sepOptions = [];
-      var found = false;
-      for (var s = 0; s < choices.length; s++) {
-        var choice = choices[s];
-        var label = choice === "" ? "(none)" : choice;
-        sepOptions.push({ value: choice, label: label });
-        if (choice === String(current === undefined ? "" : current)) found = true;
-      }
-      if (!found) sepOptions.push({ value: String(current), label: String(current) });
-      return ui.select({
-        key: "quota-setting-" + key,
-        value: String(current === undefined ? "" : current),
-        options: sepOptions,
-        onChange: function (event) {
-          setDraft(key, event ? event.value : "");
-        },
-      });
-    }
-    return ui.text("—", { size: 12, color: "text-weak" });
-  }
-
-  function providerSwitchRow(view, provider) {
-    var off = currentSetting("providers.off");
-    var disabled = Array.isArray(off) && off.indexOf(provider.id) >= 0;
-    return ui.settingsRow(
-      {
-        id: "quota-provider-" + provider.id,
-        title: provider.label,
-        description: provider.id,
-      },
-      ui.switch({
-        key: "quota-provider-switch-" + provider.id,
-        checked: !disabled,
-        onChange: function (event) {
-          var list = Array.isArray(off) ? off.slice() : [];
-          var enabled = event && event.checked === true;
-          var index = list.indexOf(provider.id);
-          if (enabled && index >= 0) list.splice(index, 1);
-          if (!enabled && index < 0) list.push(provider.id);
-          setDraft("providers.off", list);
-        },
-      }),
-    );
-  }
-
-  function settingsSectionNode(view, section) {
-    var rows = [];
-    var keys = section.keys || [];
-    for (var i = 0; i < keys.length; i++) {
-      var key = keys[i];
-      var rule = settingsState.rules[key];
-      if (!rule || rule.fileOnly) continue;
-      var desc = settingsDescription(key);
-      var title = settingTitle(key);
-      rows.push(
-        ui.settingsRow(
-          {
-            id: "quota-setting-" + key,
-            title: title,
-            description: desc,
-          },
-          settingControl(view, key, rule),
-        ),
-      );
-    }
-    var children = [];
-    var header = [
-      ui.text(t(section.title), { size: 13, weight: "semibold", color: "text-strong" }),
-    ];
-    if (section.description && t.has(section.description)) {
-      header.push(ui.text(t(section.description), { size: 11, color: "text-weak", wrap: true }));
-    }
-    children.push(ui.col({ gap: 2 }, header));
-    if (rows.length > 0) {
-      children.push(ui.settingsList({}, rows));
-    }
-    children.push(
-      ui.row({ gap: 6, align: "center" }, [
-        ui.spacer(),
-        ui.button({
-          key: "quota-section-reset-" + section.title,
-          text: t("settings.resetSection"),
-          size: "small",
-          variant: "ghost",
-          onPress: function () {
-            resetDraftSection(keys);
-          },
-        }),
-      ]),
-    );
-    return ui.col({ gap: 6, w: "full" }, children);
-  }
-
-  function settingsPageNode(view) {
-    if (!settingsState.loaded) {
-      if (settingsState.error) {
-        return ui.col({ pad: 16, gap: 8 }, [
-          ui.text(
-            settingsState.errorKind === "unavailable"
-              ? t("settings.unavailable")
-              : t("settings.error", { message: settingsState.error }),
-            {
-              size: 12,
-              color: "status-danger",
-            },
-          ),
-          ui.button({
-            text: t("panel.retry"),
-            size: "small",
-            variant: "ghost",
-            onPress: function () {
-              loadSettings(true);
-            },
-          }),
-        ]);
-      }
-      return ui.col({ pad: 16, gap: 8 }, [ui.shimmer(t("settings.loading"), { size: 12 })]);
-    }
-    var draftKeys = Object.keys(settingsState.draft);
-    var dirty = draftKeys.length > 0;
-    var headerChildren = [ui.text(t("settings.intro"), { size: 12, color: "text-weak" })];
-    if (settingsState.path) {
-      headerChildren.push(
-        ui.text(t("settings.path", { path: settingsState.path }), {
-          size: 11,
-          color: "text-weaker",
-          truncate: true,
-          noWrap: true,
-        }),
-      );
-    }
-    var actions = [
-      ui.text(
-        dirty
-          ? t("settings.unsaved", { count: draftKeys.length })
-          : settingsState.savedAt
-            ? t("settings.saved")
-            : t("settings.unsaved.none"),
-        { size: 11, color: dirty ? "status-warning" : "text-weak" },
-      ),
-      ui.button({
-        key: "quota-settings-discard",
-        text: t("settings.discard"),
-        size: "small",
-        variant: "ghost",
-        disabled: !dirty || settingsState.saving,
-        onPress: function () {
-          discardDraft();
-        },
-      }),
-      ui.button({
-        key: "quota-settings-save",
-        text: t("settings.save"),
-        size: "small",
-        variant: "primary",
-        loading: settingsState.saving,
-        disabled: !dirty || settingsState.saving,
-        onPress: function () {
-          saveSettingsPage();
-        },
-      }),
-    ];
-    var nodes = [
-      ui.col({ gap: 4, w: "full" }, [
-        ui.row({ gap: 8, align: "center", w: "full" }, [
-          ui.col({ gap: 2, grow: 1 }, headerChildren),
-          ui.row({ gap: 6, align: "center" }, actions),
-        ]),
-        settingsState.saveError
-          ? ui.text(settingsState.saveError, {
-              size: 11,
-              color: "status-danger",
-              wrap: true,
-            })
-          : ui.text("", { size: 1 }),
-      ]),
-    ];
-    for (var i = 0; i < SETTINGS_SECTIONS.length; i++) {
-      nodes.push(settingsSectionNode(view, SETTINGS_SECTIONS[i]));
-    }
-    var providerRows = [];
-    for (var p = 0; p < settingsState.providers.length; p++) {
-      providerRows.push(providerSwitchRow(view, settingsState.providers[p]));
-    }
-    if (providerRows.length > 0) {
-      nodes.push(
-        ui.col({ gap: 6, w: "full" }, [
-          ui.col({ gap: 2 }, [
-            ui.text(t("section.providers"), {
-              size: 13,
-              weight: "semibold",
-              color: "text-strong",
-            }),
-            ui.text(t("section.providers.description"), {
-              size: 11,
-              color: "text-weak",
-              wrap: true,
-            }),
-          ]),
-          ui.settingsList({}, providerRows),
-        ]),
-      );
-    }
-    return ui.col({ pad: 16, gap: 14, w: "full", scrollY: true }, nodes);
   }
 
   // --- contributions -------------------------------------------------------------------------
@@ -2599,15 +2289,6 @@ module.exports = plugin.defineWindow(function (ctx) {
     description: t("panel.description"),
     icon: "status",
     order: 100,
-    list: function (sessionId) {
-      var session = sessionId ? Sessions.Get(sessionId) : Sessions.Routed();
-      if (session && !sessionOnOwnServer(session)) return [];
-      var scope = scopeOfSession(session);
-      var entry = entries.get(scopeKey(scope.directory, scope.sessionID));
-      var settings = model.settingsOf(entry ? entry.snapshot : undefined);
-      if (!settings.sidebar.show) return [];
-      return [{ instance: "main", title: t("panel.tab"), pinned: true }];
-    },
     render: function (view, props) {
       var scope = scopeFromProps(props);
       if (!scope.local) {
@@ -2688,25 +2369,34 @@ module.exports = plugin.defineWindow(function (ctx) {
     at: "session.location.menu",
     order: 0,
     render: function (view, props) {
-      if (!props || !props.sessionId) return null;
-      var session = Sessions.Get(props.sessionId);
+      var routed = Sessions.Routed();
+      var tab = activeLocalTab();
+      var sessionId =
+        props && props.sessionId
+          ? props.sessionId
+          : routed && sessionOnOwnServer(routed)
+            ? routed.id
+            : tab
+              ? tab.id
+              : undefined;
+      if (!sessionId) return null;
+      var session = Sessions.Get(sessionId);
       if (session && !sessionOnOwnServer(session)) return null;
-      var scoped = session || {
-        id: props.sessionId,
-        directory: props.directory || "",
-        serverId: "local",
-      };
+      var scoped = session ||
+        (routed && routed.id === sessionId ? routed : undefined) ||
+        (tab && tab.id === sessionId ? tab : undefined) || {
+          id: sessionId,
+          directory: props && props.directory ? props.directory : "",
+          serverId: "local",
+        };
       if (!sessionOnOwnServer(scoped)) return null;
+      var scope = scopeOfSession(scoped);
       return ui.button({
         key: "quota-session-menu-button",
         text: t("menu.sessionUsage"),
         variant: "ghost",
         onPress: function () {
-          openUsageFor(scopeOfSession(scoped), {
-            scoped: true,
-            view: "cost",
-            scopeMode: "session",
-          });
+          openUsageFor(scope, { scoped: true, view: "cost", scopeMode: "session" });
         },
       });
     },
@@ -2734,6 +2424,8 @@ module.exports = plugin.defineWindow(function (ctx) {
         (win.providerId || "") +
         "|" +
         win.breakdown +
+        "|" +
+        (win.modelKey || "") +
         "|" +
         win.askedSeq +
         "|" +
@@ -2773,42 +2465,11 @@ module.exports = plugin.defineWindow(function (ctx) {
     },
   });
 
-  ctx.AddSettingsPage({
-    id: "quota",
-    title: t("settings.title"),
-    description: "Quota, usage and cost in OpenCode",
-    icon: "status",
-    render: function (view) {
-      if (!settingsState.loaded && !settingsState.loading && !settingsState.error) {
-        task.defer(function () {
-          loadSettings(false);
-        });
-      }
-      var version =
-        changed.Version() +
-        "|" +
-        (settingsState.loaded ? "1" : "0") +
-        "|" +
-        (settingsState.loading ? "1" : "0") +
-        "|" +
-        (settingsState.error || "") +
-        "|" +
-        (settingsState.saving ? "1" : "0") +
-        "|" +
-        (settingsState.saveError || "") +
-        "|" +
-        Object.keys(settingsState.draft).length +
-        "|" +
-        settingsState.savedAt;
-      return view.Memo("quota-settings-page", version, function () {
-        return ui.col({ w: "full", h: "full", fill: "bg-base" }, [settingsPageNode(view)]);
-      });
-    },
-  });
+  ctx.AddSettingsPage(settingsController.spec());
 
   // --- lifecycle and polling -----------------------------------------------------------------
 
-  Sessions.RoutedChanged.Connect(function () {
+  function routedChanged() {
     var scope = routedScope();
     var entry = entryFor(scope.directory, scope.sessionID);
     ensureLoaded(entry);
@@ -2817,7 +2478,12 @@ module.exports = plugin.defineWindow(function (ctx) {
       if (win.view !== "limits") requestUsage();
     }
     bump();
-  });
+  }
+
+  Sessions.RoutedChanged.Connect(routedChanged);
+  if (Tabs && Tabs.Changed && typeof Tabs.Changed.Connect === "function") {
+    Tabs.Changed.Connect(routedChanged);
+  }
 
   Windows.Changed.Connect(function (id) {
     if (id === USAGE_WINDOW_ID) {
@@ -2857,6 +2523,47 @@ module.exports = plugin.defineWindow(function (ctx) {
       }
     });
     if (applied) bump();
+  });
+
+  function listenTurn(prefix, onEvent) {
+    Server.OnEvent(prefix, { server: "local" }).Connect(function (event) {
+      onEvent(eventPayload(event), event);
+    });
+  }
+
+  listenTurn("session.execution.succeeded", function (payload, event) {
+    if (typeof payload.sessionID !== "string" || !payload.sessionID) return;
+    var sessionID = payload.sessionID;
+    task.spawn(function () {
+      return handleTurn("reply", sessionID, event);
+    });
+  });
+
+  listenTurn("session.compaction.ended", function (payload, event) {
+    if (typeof payload.sessionID !== "string" || !payload.sessionID) return;
+    var sessionID = payload.sessionID;
+    task.spawn(function () {
+      return handleTurn("compaction", sessionID, event);
+    });
+  });
+
+  listenTurn("session.tool.input.started", function (payload) {
+    if (payload.name === "question" && typeof payload.id === "string") {
+      questionToolCalls.add(payload.id);
+    }
+  });
+
+  listenTurn("session.tool.success", function (payload, event) {
+    if (typeof payload.id !== "string" || !questionToolCalls.delete(payload.id)) return;
+    if (typeof payload.sessionID !== "string" || !payload.sessionID) return;
+    var sessionID = payload.sessionID;
+    task.spawn(function () {
+      return handleTurn("question", sessionID, event);
+    });
+  });
+
+  listenTurn("session.tool.failed", function (payload) {
+    if (typeof payload.id === "string") questionToolCalls.delete(payload.id);
   });
 
   var clock = setInterval(function () {

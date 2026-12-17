@@ -117,6 +117,7 @@ for (const required of [
   "gui-experimental/plugin.toml",
   "gui-experimental/init.js",
   "gui-experimental/gui-model.js",
+  "gui-experimental/gui-settings.js",
   "gui-experimental/locales/en.json",
 ]) {
   if (!files.includes(required)) {

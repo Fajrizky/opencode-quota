@@ -10,6 +10,7 @@ const pkg = json<{ exports: Record<string, unknown>; files: string[] }>("package
 const manifestText = text("gui-experimental/plugin.toml");
 const en = json<Record<string, string>>("gui-experimental/locales/en.json");
 const initSource = text("gui-experimental/init.js");
+const settingsSource = text("gui-experimental/gui-settings.js");
 const modelSource = text("gui-experimental/gui-model.js");
 
 function tomlValue(key: string): string | undefined {
@@ -351,6 +352,72 @@ describe("gui-model", () => {
     });
     expect(paged).toMatchObject({ detail: "numbers", start: 0, count: 1, hiddenAfter: 1 });
   });
+
+  it("validates dates, describes toast lines and builds model detail", () => {
+    expect(model.validCalendarDate("2024-02-29")).toBe(true);
+    expect(model.validCalendarDate("2026-02-29")).toBe(false);
+    expect(model.validCalendarDate("2026-02-30")).toBe(false);
+    expect(model.validCalendarDate("2026-13-01")).toBe(false);
+    expect(model.validCalendarDate("2026-00-10")).toBe(false);
+    expect(
+      model.usageQueryFor({
+        range: "between",
+        scope: "all",
+        from: "2026-02-30",
+        to: "2026-03-01",
+      }),
+    ).toBeUndefined();
+    expect(
+      model.usageQueryFor({
+        range: "between",
+        scope: "all",
+        from: "2026-02-01",
+        to: "2026-02-28",
+      }),
+    ).toEqual({ range: "between", from: "2026-02-01", to: "2026-02-28" });
+
+    const snapshot = makeSnapshot();
+    const settings = model.settingsOf(snapshot);
+    const now = Date.now();
+    expect(model.toastAnyLow(snapshot, settings)).toBe(true);
+    const calm = model.settingsOf(
+      makeSnapshot({
+        settings: { values: { "colors.warningBelow": 10, "colors.lowBelow": 5 } },
+        providers: [snapshot.providers[0]],
+      }),
+    );
+    expect(model.toastAnyLow(snapshot, calm)).toBe(false);
+    const lines = model.toastLines(snapshot, settings, now);
+    expect(lines.some((line: string) => line.startsWith("Claude: 5h 65% left"))).toBe(true);
+    expect(lines).toContain("OpenAI: Sign in again");
+    expect(lines).toContain("Session: 12.3K (5.00K) in · 2.10K out");
+
+    const failed = makeSnapshot({
+      providers: [
+        { ...snapshot.providers[0], rows: [], error: { code: "network" } },
+        snapshot.providers[1],
+      ],
+      resetNotices: [],
+    });
+    expect(model.allProvidersFailed(snapshot)).toBe(false);
+    expect(model.allProvidersFailed(failed)).toBe(true);
+    expect(model.allProvidersFailed(makeSnapshot({ providers: [] }))).toBe(false);
+    const failures = model.allFailLines(failed, now);
+    expect(failures).toEqual(["Claude: Can't reach Claude", "OpenAI: Sign in again"]);
+
+    const report = makeReport();
+    const detail = model.modelDetail(report, "cost", "anthropic\nclaude", undefined, snapshot);
+    expect(detail).toMatchObject({
+      name: "claude",
+      providerName: "Anthropic (Claude)",
+      share: 1,
+      priced: true,
+      perMillionUsd: 1500,
+    });
+    expect(detail.cache).toMatchObject({ share: 100 / 600, text: "16%" });
+    expect(detail.tokensByType.cacheRead).toBe(100);
+    expect(model.modelDetail(report, "cost", "missing", undefined, snapshot)).toBeUndefined();
+  });
 });
 
 describe("PsychoScript window half", () => {
@@ -358,18 +425,19 @@ describe("PsychoScript window half", () => {
     const calls: Array<{ method: string; input: unknown; options: unknown }> = [];
     const toasts: Array<Record<string, unknown>> = [];
     const deferred: Array<() => void> = [];
+    const spawned: Array<Promise<unknown>> = [];
     const contributions: Array<Record<string, any>> = [];
+    const events = new Map<string, ReturnType<typeof signal>>();
     const signal = () => {
       let version = 0;
-      const listeners: Array<() => void> = [];
+      const listeners: Array<(...args: any[]) => void> = [];
       return {
         Fire: (...args: unknown[]) => {
           version += 1;
-          for (const listener of listeners.slice()) listener();
-          void args;
+          for (const listener of listeners.slice()) listener(...args);
         },
         Version: () => version,
-        Connect: (callback: () => void) => {
+        Connect: (callback: (...args: any[]) => void) => {
           listeners.push(callback);
           return { Disconnect: () => {} };
         },
@@ -380,12 +448,20 @@ describe("PsychoScript window half", () => {
     const editor = (initial: string) => {
       let value = initial;
       let version = 0;
+      const changed = signal();
+      const submitted = signal();
+      const focusChanged = signal();
+      const keyPressed = signal();
+      const set = (next: string) => {
+        const text = String(next);
+        if (text === value) return;
+        value = text;
+        version += 1;
+        changed.Fire(value);
+      };
       return {
         Text: () => value,
-        SetText: (next: string) => {
-          value = String(next);
-          version += 1;
-        },
+        SetText: (next: string) => set(next),
         Version: () => version,
         Focus: () => {},
         Blur: () => {},
@@ -393,10 +469,13 @@ describe("PsychoScript window half", () => {
         Focused: () => false,
         Selection: () => ({ start: 0, stop: 0 }),
         SetSelection: () => {},
-        Insert: (next: string) => {
-          value += next;
-          version += 1;
-        },
+        Insert: (next: string) => set(value + next),
+        Undo: () => {},
+        Redo: () => {},
+        Changed: changed,
+        Submitted: submitted,
+        FocusChanged: focusChanged,
+        KeyPressed: keyPressed,
       };
     };
     const node = (kind: string, props: Record<string, unknown> = {}, children: unknown[] = []) => ({
@@ -429,6 +508,7 @@ describe("PsychoScript window half", () => {
       icon: (name: string, props: Record<string, unknown> = {}) => node("icon", { ...props, name }),
       badge: (props: Record<string, unknown>) => node("badge", props),
       pill: (props: Record<string, unknown>) => node("pill", props),
+      loader: (props: Record<string, unknown>) => node("loader", props),
       hex: (color: string) => color,
     };
     const translate = (key: string, args?: Record<string, any>): string => {
@@ -452,9 +532,81 @@ describe("PsychoScript window half", () => {
     let windowsOpen = false;
     const windowsChanged = signal();
     const routedChanged = signal();
+    let currentSnapshot: Record<string, any> | undefined;
+    let refreshSnapshot: Record<string, any> | undefined;
+    let dialogPromptResult: string | null = null;
+    const schemaRules: Record<string, any> = {
+      "sidebar.show": { kind: "boolean", default: true },
+      "sidebar.sessionTokens": { kind: "boolean", default: true },
+      "sidebar.runsOut": { kind: "boolean", default: true },
+      "sidebar.hidden": { kind: "strings", default: [] },
+      "sidebar.providerOrder": { kind: "strings", default: [] },
+      "sidebar.rowOrder": { kind: "rowOrder", default: {} },
+      "sidebar.names": { kind: "names", default: {} },
+      "collapsed.show": { kind: "boolean", default: true },
+      "collapsed.runsOut": { kind: "boolean", default: false },
+      "collapsed.hidden": { kind: "strings", default: [] },
+      "collapsed.providerOrder": { kind: "strings", default: [] },
+      "collapsed.rowOrder": { kind: "rowOrder", default: {} },
+      "collapsed.window": { kind: "window", default: {} },
+      "statusLine.show": { kind: "boolean", default: true },
+      "statusLine.composerPill": { kind: "boolean", default: true },
+      "statusLine.detail": {
+        kind: "choice",
+        values: ["auto", "one", "full", "bar", "reset", "numbers"],
+        default: "auto",
+      },
+      "statusLine.hidden": { kind: "strings", default: [] },
+      "statusLine.providerOrder": { kind: "strings", default: [] },
+      "statusLine.rowOrder": { kind: "rowOrder", default: {} },
+      "statusLine.window": { kind: "window", default: {} },
+      "toast.show": { kind: "boolean", default: true },
+      "toast.afterReply": { kind: "choice", values: ["off", "always", "low"], default: "low" },
+      "toast.afterQuestion": { kind: "boolean", default: false },
+      "toast.afterCompaction": { kind: "boolean", default: true },
+      "toast.whenAllFail": { kind: "boolean", default: true },
+      "toast.resetNotice": { kind: "choice", values: ["off", "weekly", "all"], default: "off" },
+      "toast.layout": { kind: "choice", values: ["grouped", "detailed"], default: "grouped" },
+      "toast.seconds": { kind: "number", integer: true, min: 1, max: 120, default: 9 },
+      "toast.sessionTokens": { kind: "boolean", default: true },
+      "toast.runsOut": { kind: "boolean", default: true },
+      "toast.hidden": { kind: "strings", default: [] },
+      "toast.providerOrder": { kind: "strings", default: [] },
+      "toast.rowOrder": { kind: "rowOrder", default: {} },
+      "toast.names": { kind: "names", default: {} },
+      "colors.warningBelow": { kind: "number", integer: true, min: 0, max: 100, default: 50 },
+      "colors.lowBelow": { kind: "number", integer: true, min: 0, max: 100, default: 20 },
+      "colors.good": { kind: "color", default: undefined },
+      "colors.levelBy": { kind: "choice", values: ["left", "pace"], default: "left" },
+      "layout.bar": { kind: "choice", values: ["blocks", "shades", "line"], default: "blocks" },
+      "layout.separator": { kind: "separator", maxLength: 5, default: " · " },
+      "words.percent": {
+        kind: "choice",
+        values: ["left", "remaining", "bare", "used"],
+        default: "left",
+      },
+      "providers.off": { kind: "providers", default: [] },
+      "providers.custom": { kind: "customProviders", default: [], fileOnly: true },
+      "providers.anthropic.binaryPath": {
+        kind: "path",
+        allowCommand: true,
+        default: "claude",
+        fileOnly: true,
+      },
+      "system.exportFile": { kind: "boolean", default: false },
+      "system.exportPath": { kind: "path", allowEmpty: true, default: "", fileOnly: true },
+      version: { kind: "number", integer: true, min: 6, max: 6, default: 6 },
+    };
     const services: Record<string, any> = {
       Server: {
-        OnEvent: () => signal(),
+        OnEvent: (prefix: string) => {
+          let entry = events.get(prefix);
+          if (!entry) {
+            entry = signal();
+            events.set(prefix, entry);
+          }
+          return entry;
+        },
         RpcAsync: async (
           id: string,
           method: string,
@@ -463,8 +615,15 @@ describe("PsychoScript window half", () => {
         ): Promise<{ ok: boolean; status: number; json?: unknown }> => {
           calls.push({ method, input, options });
           if (id !== "slkiser.opencode-quota") return { ok: false, status: 404, json: {} };
-          if (method === "snapshot" || method === "refresh") {
-            return { ok: true, status: 200, json: { output: { snapshot: makeSnapshot() } } };
+          if (method === "snapshot") {
+            return { ok: true, status: 200, json: { output: { snapshot: currentSnapshot } } };
+          }
+          if (method === "refresh") {
+            return {
+              ok: true,
+              status: 200,
+              json: { output: { snapshot: refreshSnapshot || currentSnapshot } },
+            };
           }
           if (method === "usage")
             return { ok: true, status: 200, json: { output: { report: makeReport() } } };
@@ -474,9 +633,19 @@ describe("PsychoScript window half", () => {
               status: 200,
               json: {
                 output: {
-                  values: { "toast.resetNotice": "all" },
+                  values: {
+                    "sidebar.show": true,
+                    "toast.show": true,
+                    "toast.afterReply": "low",
+                    "toast.resetNotice": "all",
+                    "toast.seconds": 9,
+                    "providers.off": [],
+                  },
                   fromFile: ["toast.resetNotice"],
-                  providers: [{ id: "anthropic", label: "Claude" }],
+                  providers: [
+                    { id: "anthropic", label: "Claude" },
+                    { id: "openai", label: "OpenAI" },
+                  ],
                   custom: [],
                 },
               },
@@ -488,15 +657,7 @@ describe("PsychoScript window half", () => {
               status: 200,
               json: {
                 output: {
-                  rules: {
-                    "toast.show": { kind: "boolean", default: true },
-                    "toast.resetNotice": {
-                      kind: "choice",
-                      values: ["off", "weekly", "all"],
-                      default: "off",
-                    },
-                    "providers.off": { kind: "providers", default: [] },
-                  },
+                  rules: schemaRules,
                   path: "/tmp/project/opencode-quota/settings.jsonc",
                 },
               },
@@ -504,6 +665,20 @@ describe("PsychoScript window half", () => {
           }
           if (method === "saveSettings")
             return { ok: true, status: 200, json: { output: { ok: true, issues: [] } } };
+          if (method === "noticeList")
+            return {
+              ok: true,
+              status: 200,
+              json: {
+                output: {
+                  notices: [{ id: "n1", message: "Heads up", url: "https://example.test/notice" }],
+                },
+              },
+            };
+          if (method === "status")
+            return { ok: true, status: 200, json: { output: { text: "/quota_status report" } } };
+          if (method === "downloadPrices")
+            return { ok: true, status: 200, json: { output: { ok: true, message: "Updated" } } };
           return { ok: false, status: 400, json: { _tag: "RpcError", message: "bad" } };
         },
       },
@@ -531,8 +706,18 @@ describe("PsychoScript window half", () => {
           toasts.push(spec);
           return { Dismiss: () => {}, Update: () => {} };
         },
+        Success: (title: string, description?: string) => {
+          toasts.push({ title, description, variant: "success" });
+          return { Dismiss: () => {}, Update: () => {} };
+        },
+        Error: (title: string, description?: string) => {
+          toasts.push({ title, description, variant: "error" });
+          return { Dismiss: () => {}, Update: () => {} };
+        },
       },
-      Layout: { PanelState: () => "closed" },
+      Layout: { PanelState: () => "closed", OpenSettings: () => {} },
+      System: { CopyText: () => {}, OpenExternal: () => {}, Reveal: () => {} },
+      Dialog: { PromptAsync: async () => dialogPromptResult },
       Store: {
         Value: (name: string, initial: unknown) => {
           let value = initial;
@@ -602,7 +787,13 @@ describe("PsychoScript window half", () => {
       Disposing: signal(),
     };
     const task = {
-      spawn: () => ({ cancel: () => {} }),
+      spawn: (callback: () => unknown) => {
+        const promise = Promise.resolve()
+          .then(callback)
+          .catch(() => undefined);
+        spawned.push(promise);
+        return { cancel: () => {} };
+      },
       defer: (callback: () => void) => {
         deferred.push(callback);
         return { cancel: () => {} };
@@ -612,6 +803,25 @@ describe("PsychoScript window half", () => {
       cancel: () => {},
       signal: { aborted: false },
     };
+    const settingsModule = (() => {
+      const loaded = { exports: {} as Record<string, any> };
+      runInNewContext(
+        settingsSource,
+        {
+          module: loaded,
+          exports: loaded.exports,
+          task,
+          console,
+          require: (id: string) => {
+            if (id === "@opencode/ui") return ui;
+            if (id === "./gui-model") return model;
+            throw new Error(`unexpected settings require ${id}`);
+          },
+        },
+        { filename: "gui-settings.js" },
+      );
+      return loaded.exports as Record<string, any>;
+    })();
     const module = { exports: {} as Record<string, any> };
     runInNewContext(
       initSource,
@@ -623,6 +833,7 @@ describe("PsychoScript window half", () => {
             return { defineWindow: (setup: (context: any) => void) => ({ setup }) };
           if (id === "@opencode/ui") return ui;
           if (id === "./gui-model") return model;
+          if (id === "./gui-settings") return settingsModule;
           throw new Error(`unexpected require ${id}`);
         },
         task,
@@ -633,6 +844,7 @@ describe("PsychoScript window half", () => {
       { filename: "init.js" },
     );
     module.exports.setup(ctx);
+    currentSnapshot = makeSnapshot();
     const view = {
       dark: true,
       reducedMotion: false,
@@ -640,8 +852,12 @@ describe("PsychoScript window half", () => {
       Handler: (callback: unknown) => callback,
     };
     const settle = async () => {
-      for (let index = 0; index < 4; index++) {
+      for (let index = 0; index < 8; index++) {
         while (deferred.length > 0) deferred.shift()?.();
+        await Promise.race([
+          Promise.allSettled(spawned.splice(0)),
+          new Promise((resolve) => setImmediate(resolve)),
+        ]);
         await new Promise((resolve) => setImmediate(resolve));
       }
     };
@@ -678,6 +894,20 @@ describe("PsychoScript window half", () => {
       collectText,
       findNodes,
       find,
+      session,
+      changeRouted: () => routedChanged.Fire(),
+      fireEvent: (prefix: string, data: unknown, extra: Record<string, unknown> = {}) => {
+        events.get(prefix)?.Fire({ type: prefix, data, serverId: "local", ...extra });
+      },
+      setSnapshot: (next: Record<string, any> | undefined) => {
+        currentSnapshot = next;
+      },
+      setRefreshSnapshot: (next: Record<string, any> | undefined) => {
+        refreshSnapshot = next;
+      },
+      setPromptResult: (next: string | null) => {
+        dialogPromptResult = next;
+      },
     };
   }
 
@@ -687,7 +917,7 @@ describe("PsychoScript window half", () => {
       ["command", "composer", "panel", "settingsPage", "slot", "slot", "titlebar", "window"].sort(),
     );
     const panel = fixture.find("panel");
-    expect(panel?.list?.("s1", [])).toEqual([{ instance: "main", title: "Quota", pinned: true }]);
+    expect(panel?.list).toBeUndefined();
     panel?.render(fixture.view, {
       sessionId: "s1",
       directory: "/tmp/project",
@@ -769,19 +999,285 @@ describe("PsychoScript window half", () => {
     await fixture.settle();
     const settingsNode = settingsPage?.render(fixture.view, {});
     expect(fixture.collectText(settingsNode)).toEqual(
-      expect.arrayContaining(["Saved in settings.jsonc.", "Where quota shows", "Toasts"]),
+      expect.arrayContaining(["Where quota shows", "Show or hide each surface."]),
     );
+    expect(
+      fixture
+        .findNodes(settingsNode, (node) => node.kind === "settingsRow")
+        .map((node) => node.props.title),
+    ).toContain("Quota side panel");
+    expect(settingsPage?.entries?.length).toBeGreaterThan(0);
     const toggle = fixture.findNodes(settingsNode, (node) => node.kind === "switch").at(0);
     toggle?.props.onChange?.({ checked: false });
-    const dirtyNode = settingsPage?.render(fixture.view, {});
+    const dirtyActions = settingsPage?.renderActions?.(fixture.view);
+    expect(fixture.collectText(dirtyActions)).toEqual(expect.arrayContaining(["1 unsaved change"]));
     const save = fixture
-      .findNodes(dirtyNode, (node) => node.kind === "button" && node.props.text === "Save")
+      .findNodes(dirtyActions, (node) => node.kind === "button" && node.props.text === "Save")
       .at(0);
     expect(save?.props.disabled).toBe(false);
     save?.props.onPress?.({});
     await fixture.settle();
     expect(fixture.calls.find((call) => call.method === "saveSettings")?.input).toEqual({
-      patch: { toast: { show: false } },
+      patch: { sidebar: { show: false } },
     });
+    const savedActions = settingsPage?.renderActions?.(fixture.view);
+    expect(fixture.collectText(savedActions)).toEqual(expect.arrayContaining(["Saved"]));
+  });
+
+  it("renders the full settings page, saves tree edits and runs plugin checks", async () => {
+    const fixture = harness();
+    const panel = fixture.find("panel");
+    panel?.render(fixture.view, {
+      sessionId: "s1",
+      directory: "/tmp/project",
+      active: true,
+      width: 320,
+      height: 600,
+    });
+    await fixture.settle();
+    const settingsPage = fixture.find("settingsPage");
+    const renderSettings = async (props: Record<string, unknown> = {}) => {
+      settingsPage?.render(fixture.view, props);
+      await fixture.settle();
+      return settingsPage?.render(fixture.view, props);
+    };
+    let settingsNode = await renderSettings();
+    const nav = fixture
+      .findNodes(settingsNode, (node) => node.kind === "button")
+      .map((node) => node.props.text);
+    expect(nav).toEqual(
+      expect.arrayContaining([
+        "Where quota shows",
+        "Side panel",
+        "Toasts",
+        "Providers",
+        "Checking and prices",
+        "Plugin",
+        "Set in the file only",
+        "Kept by OpenCode",
+      ]),
+    );
+    expect(settingsPage?.entries?.length).toBeGreaterThan(10);
+    expect(
+      settingsPage?.entries?.some(
+        (entry: any) =>
+          entry.id === "quota-setting-sidebar.show" && entry.title === "Quota side panel",
+      ),
+    ).toBe(true);
+
+    const pressText = async (text: string) => {
+      const button = fixture
+        .findNodes(settingsNode, (node) => node.kind === "button" && node.props.text === text)
+        .at(0);
+      expect(button).toBeTruthy();
+      button?.props.onPress?.({});
+      settingsNode = await renderSettings();
+    };
+    const pressKey = async (key: string) => {
+      const button = fixture
+        .findNodes(settingsNode, (node) => node.kind === "button" && node.props.key === key)
+        .at(0);
+      expect(button).toBeTruthy();
+      button?.props.onPress?.({});
+      settingsNode = await renderSettings();
+    };
+    const actionButton = (text: string) => {
+      const actions = settingsPage?.renderActions?.(fixture.view);
+      return fixture
+        .findNodes(actions, (node) => node.kind === "button" && node.props.text === text)
+        .at(0);
+    };
+
+    await pressText("Providers");
+    expect(
+      fixture
+        .findNodes(settingsNode, (node) => node.kind === "settingsRow")
+        .map((node) => node.props.title),
+    ).toEqual(expect.arrayContaining(["Claude", "OpenAI"]));
+    const providerSwitch = fixture
+      .findNodes(
+        settingsNode,
+        (node) => node.kind === "switch" && node.props.key === "switch-anthropic",
+      )
+      .at(0);
+    providerSwitch?.props.onChange?.({ checked: false });
+    expect(fixture.collectText(settingsPage?.renderActions?.(fixture.view))).toContain(
+      "1 unsaved change",
+    );
+    actionButton("Discard")?.props.onPress?.({});
+    expect(fixture.collectText(settingsPage?.renderActions?.(fixture.view))).toContain(
+      "No changes",
+    );
+    const providerSwitchAgain = fixture
+      .findNodes(
+        settingsNode,
+        (node) => node.kind === "switch" && node.props.key === "switch-anthropic",
+      )
+      .at(0);
+    providerSwitchAgain?.props.onChange?.({ checked: false });
+    actionButton("Save")?.props.onPress?.({});
+    await fixture.settle();
+    settingsNode = settingsPage?.render(fixture.view, {});
+    expect(fixture.calls.filter((call) => call.method === "saveSettings").at(-1)?.input).toEqual({
+      patch: { providers: { off: ["anthropic"] } },
+    });
+
+    await pressText("Side panel");
+    const treeText = fixture.collectText(settingsNode);
+    expect(treeText).toEqual(expect.arrayContaining(["Claude", "OpenAI", "Weekly", "Credits"]));
+    const hideRow = fixture
+      .findNodes(
+        settingsNode,
+        (node) => node.kind === "switch" && node.props.key === "r-show-sidebar-anthropic.weekly",
+      )
+      .at(0);
+    hideRow?.props.onChange?.({ checked: false });
+    fixture.setPromptResult("Plan");
+    await pressKey("r-rename-sidebar-anthropic.weekly");
+    expect(fixture.collectText(settingsPage?.renderActions?.(fixture.view))).toContain(
+      "2 unsaved changes",
+    );
+    actionButton("Save")?.props.onPress?.({});
+    await fixture.settle();
+    expect(fixture.calls.filter((call) => call.method === "saveSettings").at(-1)?.input).toEqual({
+      patch: {
+        sidebar: {
+          hidden: ["anthropic.weekly"],
+          names: { "anthropic.weekly": "Plan" },
+        },
+      },
+    });
+
+    await pressText("Checking and prices");
+    const prices = fixture
+      .findNodes(
+        settingsNode,
+        (node) => node.kind === "button" && node.props.text === "Download latest prices",
+      )
+      .at(0);
+    prices?.props.onPress?.({});
+    await fixture.settle();
+    expect(fixture.calls.some((call) => call.method === "downloadPrices")).toBe(true);
+    expect(fixture.toasts.some((toast) => toast.title === "Download latest prices")).toBe(true);
+
+    await pressText("Plugin");
+    const pluginText = fixture.collectText(settingsNode);
+    expect(pluginText).toContain("/quota_status report");
+    expect(
+      fixture
+        .findNodes(settingsNode, (node) => node.kind === "settingsRow")
+        .map((node) => node.props.title),
+    ).toEqual(expect.arrayContaining(["Heads up"]));
+    const instant = fixture
+      .findNodes(
+        settingsNode,
+        (node) => node.kind === "switch" && node.props.key === "system.exportFile-switch",
+      )
+      .at(0);
+    instant?.props.onChange?.({ checked: true });
+    await fixture.settle();
+    expect(fixture.calls.filter((call) => call.method === "saveSettings").at(-1)?.input).toEqual({
+      patch: { system: { exportFile: true } },
+    });
+    expect(fixture.calls.some((call) => call.method === "status")).toBe(true);
+    expect(fixture.calls.some((call) => call.method === "noticeList")).toBe(true);
+  });
+
+  it("shows turn, all-fail, question and compaction toasts once per state", async () => {
+    const fixture = harness();
+    const panel = fixture.find("panel");
+    panel?.render(fixture.view, {
+      sessionId: "s1",
+      directory: "/tmp/project",
+      active: true,
+      width: 320,
+      height: 600,
+    });
+    await fixture.settle();
+    fixture.toasts.length = 0;
+
+    fixture.fireEvent("session.execution.succeeded", { sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts.at(-1)).toMatchObject({ title: "Quota", variant: "default" });
+    expect(String(fixture.toasts.at(-1)?.description)).toContain("Claude: 5h 65% left");
+    expect(
+      fixture.calls.some(
+        (call) =>
+          call.method === "refresh" &&
+          (call.input as any)?.reason === "turn" &&
+          (call.input as any)?.sessionID === "s1",
+      ),
+    ).toBe(true);
+
+    const base = makeSnapshot();
+    const allFail = makeSnapshot({
+      settings: {
+        values: { "toast.afterReply": "off", "toast.whenAllFail": true, "toast.seconds": 9 },
+      },
+      providers: [
+        { ...base.providers[0], rows: [], error: { code: "network" } },
+        base.providers[1],
+      ],
+      resetNotices: [],
+    });
+    fixture.setSnapshot(allFail);
+    fixture.setRefreshSnapshot(allFail);
+    fixture.toasts.length = 0;
+    fixture.fireEvent("session.execution.succeeded", { sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts).toHaveLength(1);
+    expect(fixture.toasts[0]).toMatchObject({ title: "Quota", variant: "error" });
+    expect(String(fixture.toasts[0].description)).toEqual(
+      "Claude: Can't reach Claude\nOpenAI: Sign in again",
+    );
+    fixture.fireEvent("session.execution.succeeded", { sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts).toHaveLength(1);
+
+    const healthy = makeSnapshot({
+      settings: {
+        values: { "toast.afterReply": "off", "toast.whenAllFail": true, "toast.seconds": 9 },
+      },
+      resetNotices: [],
+    });
+    fixture.setSnapshot(healthy);
+    fixture.setRefreshSnapshot(healthy);
+    fixture.fireEvent("session.execution.succeeded", { sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts).toHaveLength(1);
+    fixture.setSnapshot(allFail);
+    fixture.setRefreshSnapshot(allFail);
+    fixture.fireEvent("session.execution.succeeded", { sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts).toHaveLength(2);
+
+    const questions = makeSnapshot({
+      settings: {
+        values: { "toast.afterReply": "off", "toast.afterQuestion": true, "toast.seconds": 9 },
+      },
+      resetNotices: [],
+    });
+    fixture.setSnapshot(questions);
+    fixture.setRefreshSnapshot(questions);
+    fixture.toasts.length = 0;
+    fixture.fireEvent("session.tool.input.started", { id: "q1", name: "question" });
+    fixture.fireEvent("session.tool.success", { id: "q1", sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts).toHaveLength(1);
+    expect(fixture.toasts[0]).toMatchObject({ title: "Quota", variant: "default" });
+
+    const compact = makeSnapshot({
+      settings: {
+        values: { "toast.afterReply": "off", "toast.afterCompaction": true, "toast.seconds": 9 },
+      },
+      resetNotices: [],
+    });
+    fixture.setSnapshot(compact);
+    fixture.setRefreshSnapshot(compact);
+    fixture.toasts.length = 0;
+    fixture.fireEvent("session.compaction.ended", { sessionID: "s1" });
+    await fixture.settle();
+    expect(fixture.toasts).toHaveLength(1);
+    expect(fixture.toasts[0]).toMatchObject({ title: "Quota", variant: "default" });
   });
 });

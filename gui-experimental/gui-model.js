@@ -1623,6 +1623,18 @@ function niceMax(max) {
   return nice * power;
 }
 
+function validCalendarDate(text) {
+  var match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(text || ""));
+  if (!match) return false;
+  var year = Number(match[1]);
+  var month = Number(match[2]);
+  var day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  var date = new Date(2000, 0, 1);
+  date.setFullYear(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day;
+}
+
 function usageQueryFor(choice) {
   if (choice.scope !== "all") {
     if (!choice.sessionID) return undefined;
@@ -1633,9 +1645,117 @@ function usageQueryFor(choice) {
   if (choice.range !== "between") return { range: choice.range };
   var from = choice.from || "";
   var to = choice.to || "";
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return undefined;
+  if (!validCalendarDate(from) || !validCalendarDate(to)) return undefined;
   if (to < from) return undefined;
   return { range: "between", from: from, to: to };
+}
+
+function allProvidersFailed(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.providers) || snapshot.providers.length === 0)
+    return false;
+  for (var i = 0; i < snapshot.providers.length; i++) {
+    if (!snapshot.providers[i].error) return false;
+  }
+  return true;
+}
+
+function toastTitle(group) {
+  return group.account ? group.name + " (" + group.account + ")" : group.name;
+}
+
+function toastAnyLow(snapshot, settings) {
+  var groups = visibleGroups(snapshot, settings, "toast", settings.words);
+  for (var i = 0; i < groups.length; i++) {
+    var rows = groups[i].rows;
+    for (var r = 0; r < rows.length; r++) {
+      var row = rows[r].row;
+      if (
+        typeof row.percentRemaining === "number" &&
+        levelOf(row.percentRemaining, settings.colors) !== "good"
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function toastLines(snapshot, settings, nowMs) {
+  var words = settings.words;
+  var groups = visibleGroups(snapshot, settings, "toast", words);
+  var place = {
+    words: words,
+    nowMs: nowMs,
+    names: "words",
+    percent: "words",
+    evenUse: false,
+    pace: settings.toast.runsOut ? "runsOut" : undefined,
+  };
+  var lines = [];
+  for (var i = 0; i < groups.length; i++) {
+    var group = groups[i];
+    var title = toastTitle(group);
+    var error = errorWords(group, nowMs);
+    if (error) {
+      lines.push(title + ": " + error);
+      continue;
+    }
+    var parts = [];
+    for (var r = 0; r < group.rows.length; r++) {
+      var facts = rowFacts(group.rows[r], group, place);
+      var text = facts.name + " " + facts.value;
+      if (facts.reset) text += " " + facts.reset;
+      if (facts.pace) text += " (" + facts.pace.words + ")";
+      parts.push(text);
+    }
+    if (parts.length > 0) lines.push(title + ": " + parts.join(" · "));
+  }
+  if (settings.toast.sessionTokens && snapshot.sessionTokens) {
+    lines.push("Session: " + sessionTokensText(snapshot.sessionTokens));
+  }
+  return lines;
+}
+
+function allFailLines(snapshot, nowMs) {
+  var lines = [];
+  var providers = snapshot && Array.isArray(snapshot.providers) ? snapshot.providers : [];
+  for (var i = 0; i < providers.length; i++) {
+    var provider = providers[i];
+    if (!provider.error) continue;
+    var label = provider.label || provider.providerId;
+    var words = errorWords({ name: label, error: provider.error }, nowMs);
+    lines.push(label + ": " + (words || "Failed"));
+  }
+  return lines;
+}
+
+function modelDetail(report, mode, key, providerID, snapshot) {
+  var models = report.models || [];
+  var model;
+  for (var i = 0; i < models.length; i++) {
+    if (modelKey(models[i]) === key) {
+      model = models[i];
+      break;
+    }
+  }
+  if (!model) return undefined;
+  var view = usageView(report, mode, providerID, snapshot);
+  var cache = cacheHit(model.tokensByType);
+  var detail = {
+    model: model,
+    key: key,
+    name: modelName(report, model),
+    providerName: usageProviderName(model.providerID, report, snapshot),
+    share: share(mode === "cost" ? model.costUsd : model.tokens, view.total),
+    tokensByType: model.tokensByType || emptyByType(),
+    costByType: model.costByType || emptyByType(),
+    chart: chartOf(report, [model], mode),
+  };
+  detail.priced = model.priced !== false;
+  if (detail.priced && model.tokens > 0)
+    detail.perMillionUsd = (model.costUsd / model.tokens) * 1000000;
+  if (cache) detail.cache = cache;
+  return detail;
 }
 
 module.exports = {
@@ -1702,4 +1822,10 @@ module.exports = {
   chartMax: chartMax,
   niceMax: niceMax,
   usageQueryFor: usageQueryFor,
+  validCalendarDate: validCalendarDate,
+  allProvidersFailed: allProvidersFailed,
+  toastLines: toastLines,
+  toastAnyLow: toastAnyLow,
+  allFailLines: allFailLines,
+  modelDetail: modelDetail,
 };
