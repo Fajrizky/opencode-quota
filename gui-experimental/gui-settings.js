@@ -361,6 +361,7 @@ function createSettingsController(ctx, shared) {
   let saveError = "";
   let savedAt = 0;
   let section = "places";
+  let sectionPickerOpen = false;
   let lastTarget = "";
   let draft = {};
   let fieldErrors = {};
@@ -2092,7 +2093,28 @@ function createSettingsController(ctx, shared) {
       ]);
     }
     var def = sectionById(section);
-    var nodes = [];
+    var nodes = [
+      ui.row({ key: "sec-head-row", w: "full", align: "center", gap: 8 }, [
+        ui.button({
+          key: "settings-section-toggle",
+          text: t("settings.title") + (sectionPickerOpen ? "  ▴" : "  ▾"),
+          size: "small",
+          variant: "ghost",
+          pressed: sectionPickerOpen,
+          onPress: function () {
+            sectionPickerOpen = !sectionPickerOpen;
+            notify();
+          },
+        }),
+        ui.text(t.text(def.title), {
+          key: "sec-title",
+          size: 15,
+          weight: "semibold",
+          color: "text-strong",
+          wrap: true,
+        }),
+      ]),
+    ];
     if (saveError) {
       nodes.push(
         ui.text(t("settings.saveFailed", { message: saveError }), {
@@ -2102,6 +2124,52 @@ function createSettingsController(ctx, shared) {
         }),
       );
     }
+    var body = [];
+    if (sectionPickerOpen) {
+      body = sectionButtons(def);
+    } else {
+      if (def.description) {
+        body.push(
+          ui.text(t.text(def.description), {
+            key: "desc",
+            size: 11,
+            color: "text-weak",
+            wrap: true,
+          }),
+        );
+      }
+      body = body.concat(renderSectionContent(view, def));
+      if (def.keys.length) {
+        body.push(
+          ui.row({ key: "section-footer", w: "full", pad: 8 }, [
+            ui.button({
+              key: "reset-" + def.id,
+              text: t("settings.resetSection"),
+              size: "small",
+              variant: "ghost",
+              disabled: saving,
+              onPress: function () {
+                resetSection(def.id);
+              },
+            }),
+          ]),
+        );
+      }
+    }
+    return ui.col(
+      {
+        pad: 16,
+        gap: sectionPickerOpen ? 4 : 12,
+        w: "full",
+        h: "full",
+        shrink: true,
+        scrollY: true,
+      },
+      nodes.concat(body),
+    );
+  }
+
+  function sectionButtons(def) {
     var navButtons = [];
     for (var i = 0; i < SECTIONS.length; i++) {
       var item = SECTIONS[i];
@@ -2115,6 +2183,7 @@ function createSettingsController(ctx, shared) {
           onPress: (function (id) {
             return function () {
               section = id;
+              sectionPickerOpen = false;
               if (id === "plugin") ensurePluginExtras();
               notify();
             };
@@ -2122,43 +2191,7 @@ function createSettingsController(ctx, shared) {
         }),
       );
     }
-    nodes.push(ui.row({ key: "settings-nav", w: "full", gap: 4, wrap: true }, navButtons));
-    var sectionHeader = ui.row(
-      { key: "sec-head-row", w: "full", align: "center", justify: "between", gap: 8 },
-      [
-        ui.col({ key: "sec-title", gap: 2, grow: 1 }, [
-          ui.text(t.text(def.title), {
-            key: "title",
-            size: 15,
-            weight: "semibold",
-            color: "text-strong",
-          }),
-          def.description
-            ? ui.text(t.text(def.description), {
-                key: "desc",
-                size: 11,
-                color: "text-weak",
-                wrap: true,
-              })
-            : ui.text("", { key: "desc", size: 1 }),
-        ]),
-        ui.button({
-          key: "reset-" + def.id,
-          text: t("settings.resetSection"),
-          size: "small",
-          variant: "ghost",
-          onPress: (function (id) {
-            return function () {
-              resetSection(id);
-            };
-          })(def.id),
-        }),
-      ],
-    );
-    nodes.push(sectionHeader);
-    var content = renderSectionContent(view, def);
-    for (var b = 0; b < content.length; b++) nodes.push(content[b]);
-    return ui.col({ pad: 16, gap: 12, w: "full", h: "full", shrink: true, scrollY: true }, nodes);
+    return navButtons;
   }
 
   function buildEntries() {
@@ -2226,7 +2259,12 @@ function createSettingsController(ctx, shared) {
           shared.version() + "|" + saving + "|" + changed.length + "|" + saveMessage(),
           function () {
             return ui.row({ key: "settings-actions", align: "center", gap: 8 }, [
-              ui.text(label, { key: "unsaved-count", size: 11, color: "text-weak" }),
+              ui.text(label, {
+                key: "unsaved-count",
+                size: 11,
+                color: dirty ? "status-warning" : "text-weak",
+                wrap: true,
+              }),
               ui.button({
                 key: "discard",
                 text: t("settings.discard"),
@@ -2254,11 +2292,13 @@ function createSettingsController(ctx, shared) {
       },
       render: function (view, props) {
         ensureLoaded();
-        if (props && props.target && props.target !== lastTarget) {
-          lastTarget = props.target;
-          var target = sectionForTarget(props.target);
+        var nextTarget = (props && props.target) || "";
+        if (nextTarget !== lastTarget) {
+          lastTarget = nextTarget;
+          var target = sectionForTarget(nextTarget);
           if (target) {
             section = target.id;
+            sectionPickerOpen = false;
             if (section === "plugin") ensurePluginExtras();
           }
         }
@@ -2275,7 +2315,9 @@ function createSettingsController(ctx, shared) {
           "|" +
           section +
           "|" +
-          (props && props.target ? props.target : "") +
+          sectionPickerOpen +
+          "|" +
+          nextTarget +
           "|" +
           saving +
           "|" +

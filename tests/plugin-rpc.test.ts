@@ -21,6 +21,7 @@ import {
   writePluginTestSettings,
 } from "./helpers/plugin-test-harness.js";
 import { writeSessionDatabase } from "./helpers/session-database.js";
+import { setMessageAgents } from "./helpers/usage-history.js";
 
 const folders = useOpencodeFolders();
 const TEST_RUNTIME_ROOT = folders.root;
@@ -186,10 +187,23 @@ describe("server quota RPC", () => {
       ],
     });
     useSettings({ providers: { pricing: { source: "bundled", autoRefreshDays: 7 } } });
+    setMessageAgents(databasePath, { msg_prices: "build" });
     // The same prices reach the report, Web/Desktop text commands and status diagnostics.
     const { call, runCommand, ctx } = await setupServer({ directory });
     const { report } = (await call("usage", { range: "today" })) as { report: UsageReport };
     expect(report.totals.costUsd).toBeCloseTo(3.9, 9);
+    expect(report.agents).toEqual([
+      {
+        agent: "build",
+        role: "parent",
+        providerID: "team-gateway",
+        modelID: "demo/model",
+        requests: 1,
+        tokens: report.totals.tokens,
+        costUsd: report.totals.costUsd,
+        unpricedTokens: 0,
+      },
+    ]);
     expect(report.totals.cacheSavingsUsd).toBeCloseTo(3, 9);
     expect(report.totals.unpricedTokens).toBe(0);
     expect(report.totals.costByType).toEqual({

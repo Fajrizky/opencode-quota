@@ -59,6 +59,8 @@ function requiredPackageFiles(): string[] {
     if (file === "gui-experimental/plugin.toml") {
       paths.add("gui-experimental/init.js");
       paths.add("gui-experimental/gui-model.js");
+      paths.add("gui-experimental/gui-health.js");
+      paths.add("gui-experimental/gui-insights.js");
       paths.add("gui-experimental/gui-settings.js");
       paths.add("gui-experimental/locales/en.json");
     }

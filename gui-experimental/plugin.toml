@@ -22,3 +22,7 @@ entry = "init.js"
 [[stores]]
 name = "panel-open"
 scope = "global"
+
+[[stores]]
+name = "dashboard-prefs"
+scope = "global"

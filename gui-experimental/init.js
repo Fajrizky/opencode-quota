@@ -3,7 +3,7 @@
  *
  * OpenCode 2.6+ reads this plugin's Desktop GUI from `plugin.toml` and this zero-build CommonJS
  * entry. The surfaces mirror the legacy Electron GUI (`src/gui/*`):
- *   - `/quota` palette command and the usage window (Limits, Cost and Tokens reports),
+ *   - `/quota` palette command and the usage dashboard,
  *   - the Quota tab in the session's side region (open or folded),
  *   - the titlebar pill (the collapsed sidebar),
  *   - the pill above the composer (the current model's limit),
@@ -21,6 +21,8 @@ const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const model = require("./gui-model");
 const settingsModule = require("./gui-settings");
+const insights = require("./gui-insights");
+const health = require("./gui-health");
 
 const QUOTA_RPC_ID = "slkiser.opencode-quota";
 const POLL_SECONDS = 60;
@@ -31,11 +33,18 @@ const PANEL_STORE = "panel-open";
 const PANEL_ID = "quota";
 const USAGE_WINDOW_ID = "usage";
 
-const VIEWS = ["cost", "tokens", "limits"];
+const VIEWS = ["overview", "limits", "cost", "tokens", "agents", "settings"];
 const SCOPES = ["all", "session", "tree"];
 const RANGES = ["today", "24h", "7d", "30d", "90d", "all", "between"];
 const BREAKDOWNS = ["model", "provider", "day"];
-const VIEW_KEYS = { cost: "view.cost", tokens: "view.tokens", limits: "view.limits" };
+const VIEW_KEYS = {
+  overview: "dash.overview",
+  cost: "view.cost",
+  tokens: "view.tokens",
+  limits: "view.limits",
+  agents: "dash.agents",
+  settings: "dash.settings",
+};
 const SCOPE_KEYS = { all: "scope.all", session: "scope.session", tree: "scope.tree" };
 const RANGE_KEYS = {
   today: "range.today",
@@ -147,6 +156,18 @@ module.exports = plugin.defineWindow(function (ctx) {
   const Layout = ctx.GetService("Layout");
   const Store = ctx.GetService("Store");
   const I18n = ctx.GetService("I18n");
+  const System = ctx.GetService("System");
+  const App = ctx.GetService("App");
+  const prefs = Store.Value("dashboard-prefs", "{}");
+  const contract = (plugin.contract || "1.15").split(".");
+  const transitions = contract[0] === "1" && Number(contract[1]) >= 15;
+  function motion(view) {
+    return (
+      transitions &&
+      !(view && view.reducedMotion) &&
+      !(App && typeof App.ReducedMotion === "function" && App.ReducedMotion())
+    );
+  }
 
   function t(key, args) {
     return I18n.T(key, args);
@@ -343,7 +364,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     return payload;
   }
 
-  async function loadEntry(entry, mode, reason) {
+  async function loadEntry(entry, mode, reason, providerIds) {
     entry.seq += 1;
     var seq = entry.seq;
     entry.loading = true;
@@ -351,6 +372,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     var input;
     if (mode === "refresh") {
       input = { reason: reason || "manual" };
+      if (providerIds) input.providerIds = providerIds;
       if (entry.sessionID) input.sessionID = entry.sessionID;
     } else {
       input = {};
@@ -366,6 +388,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       entry.failureType = undefined;
       entry.retries = 0;
       if (out && out.snapshot) applySnapshot(entry, out.snapshot);
+      else entry.failure = t("dash.failed");
       bump();
     } catch (error) {
       if (seq !== entry.seq) return;
@@ -523,7 +546,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     open: false,
     followRouted: true,
     scope: { directory: undefined, sessionID: undefined },
-    view: "limits",
+    view: "overview",
     range: "7d",
     scopeMode: "all",
     from: firstOfMonthString(),
@@ -543,6 +566,75 @@ module.exports = plugin.defineWindow(function (ctx) {
     usageRetries: 0,
   };
 
+  function freshState() {
+    return { pending: Object.create(null), latency: Object.create(null) };
+  }
+  var state = freshState();
+  var reveal = { active: false, progress: 1, startedAt: 0, timer: undefined, lastView: undefined };
+
+  function stopReveal() {
+    if (reveal.timer) {
+      try {
+        reveal.timer.cancel();
+      } catch {}
+      reveal.timer = undefined;
+    }
+    reveal.active = false;
+    reveal.progress = 1;
+  }
+
+  function revealTick() {
+    if (!win.open || !reveal.active) return;
+    var elapsed = Date.now() - reveal.startedAt;
+    var progress = Math.min(1, elapsed / 200);
+    reveal.progress = 1 - Math.pow(1 - progress, 3);
+    bump();
+    if (progress < 1) reveal.timer = task.delay(0.024, revealTick);
+    else {
+      reveal.active = false;
+      reveal.progress = 1;
+      reveal.timer = undefined;
+      bump();
+    }
+  }
+
+  function startReveal() {
+    if (reveal.timer) {
+      try {
+        reveal.timer.cancel();
+      } catch {}
+      reveal.timer = undefined;
+    }
+    if (!motion(reveal.lastView)) {
+      reveal.active = false;
+      reveal.progress = 1;
+      return;
+    }
+    reveal.active = true;
+    reveal.progress = 0;
+    reveal.startedAt = Date.now();
+    reveal.timer = task.delay(0.024, revealTick);
+  }
+
+  function clearSelection() {
+    state = freshState();
+    win.modelKey = undefined;
+    win.usageRetries = 0;
+  }
+
+  function invalidateScope() {
+    clearSelection();
+    stopReveal();
+    win.askedSeq += 1;
+    win.answered = undefined;
+    win.error = undefined;
+    win.loading = false;
+    win.refreshing = false;
+    win.filterMenu = undefined;
+    win.datePick = undefined;
+    win.dateError = undefined;
+  }
+
   function usageQuestion() {
     var scope = win.scope || { directory: undefined, sessionID: undefined };
     var entry = entryFor(scope.directory, scope.sessionID);
@@ -561,6 +653,11 @@ module.exports = plugin.defineWindow(function (ctx) {
     win.askedSeq += 1;
     var seq = win.askedSeq;
     var query = usageQuestion();
+    var requestKey = JSON.stringify([win.scope.directory, query]);
+    if (win.answered && win.answered.requestKey !== requestKey) {
+      win.answered = undefined;
+      win.usageRetries = 0;
+    }
     if (!query) {
       win.loading = false;
       win.error = undefined;
@@ -576,6 +673,7 @@ module.exports = plugin.defineWindow(function (ctx) {
         win.loading = false;
         win.usageRetries = 0;
         win.answered = {
+          requestKey: requestKey,
           report: out && out.report ? out.report : undefined,
           range: win.range,
           scopeMode: win.scopeMode,
@@ -612,28 +710,19 @@ module.exports = plugin.defineWindow(function (ctx) {
     var opts = options || {};
     var wasOpen = Windows.IsOpen(USAGE_WINDOW_ID);
     if (!wasOpen) {
-      win.view = opts.view || "limits";
+      win.view = opts.view || "overview";
       win.scopeMode = opts.scopeMode || "all";
       win.range = "7d";
       win.providerId = undefined;
       win.breakdown = "model";
-      win.modelKey = undefined;
-      win.answered = undefined;
-      win.error = undefined;
-      win.loading = false;
-      win.askedSeq += 1;
-      win.refreshing = false;
-      win.usageRetries = 0;
       win.from = firstOfMonthString();
       win.to = todayString();
-      win.filterMenu = undefined;
-      win.dateError = undefined;
-      win.datePick = undefined;
       win.pickMonth = undefined;
     } else {
       if (opts.view) win.view = opts.view;
       if (opts.scopeMode) win.scopeMode = opts.scopeMode;
     }
+    invalidateScope();
     win.scope = {
       directory: scope ? scope.directory : undefined,
       sessionID: scope ? scope.sessionID : undefined,
@@ -648,54 +737,122 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   function openUsage() {
-    openUsageFor(routedScope(), {});
+    openUsageFor(routedScope(), { view: "overview" });
+  }
+
+  function eligibleProviders(entry) {
+    var providers = entry.snapshot ? entry.snapshot.providers : [];
+    var now = Date.now();
+    return providers
+      .filter(function (provider) {
+        return (
+          !provider.refreshing &&
+          !state.pending[provider.providerId] &&
+          !(provider.error && provider.error.retryAtMs > now)
+        );
+      })
+      .map(function (provider) {
+        return provider.providerId;
+      });
+  }
+
+  async function refreshProvider(entry, selection, id) {
+    if (
+      !win.open ||
+      selection !== state ||
+      win.refreshing ||
+      !id ||
+      eligibleProviders(entry).indexOf(id) < 0
+    )
+      return;
+    var input = { reason: "manual", providerIds: [id] };
+    if (entry.sessionID) input.sessionID = entry.sessionID;
+    selection.pending[id] = true;
+    var seq = entry.seq;
+    bump();
+    var start = Date.now();
+    try {
+      var out = await callRpc("refresh", input, entry.directory);
+      if (selection !== state || seq !== entry.seq) return;
+      if (!out || !out.snapshot) entry.failure = t("dash.failed");
+      else applySnapshot(entry, out.snapshot);
+    } catch {
+      if (selection === state && seq === entry.seq) entry.failure = t("dash.failed");
+    } finally {
+      selection.pending[id] = false;
+      if (selection === state) {
+        selection.latency[id] = Math.max(0, Date.now() - start);
+        bump();
+      }
+    }
   }
 
   function refreshUsageWindow() {
+    if (!win.open || win.refreshing) return;
     var entry = entryFor(win.scope.directory, win.scope.sessionID);
+    var ids = eligibleProviders(entry);
+    if (win.view !== "limits") requestUsage();
+    if (entry.snapshot && entry.snapshot.providers.length && !ids.length) {
+      Toast.Show({ title: t("dash.wait"), duration: 3 });
+      return;
+    }
+    var scope = win.scope;
     win.refreshing = true;
     entry.failure = undefined;
     bump();
-    loadEntry(entry, "refresh", "manual").then(function () {
+    loadEntry(
+      entry,
+      "refresh",
+      "manual",
+      entry.snapshot && ids.length < entry.snapshot.providers.length ? ids : undefined,
+    ).then(function () {
+      if (!win.open || win.scope !== scope) return;
       win.refreshing = false;
       bump();
     });
-    if (win.view !== "limits") requestUsage();
   }
 
   function pickView(viewId) {
+    if (viewId === "settings") {
+      Layout.OpenSettings("quota");
+      return;
+    }
+    if (VIEWS.indexOf(viewId) < 0) return;
+    var changedView = win.view !== viewId;
+    var needsReport = win.view === "limits" && viewId !== "limits" && !win.loading && !win.answered;
     win.view = viewId;
     win.filterMenu = undefined;
     win.dateError = undefined;
     win.datePick = undefined;
-    win.modelKey = undefined;
-    if (viewId !== "limits") requestUsage();
+    if (changedView) startReveal();
+    if (needsReport) requestUsage();
     else bump();
   }
 
   function pickRange(range) {
+    var changedRange = range !== win.range;
     win.range = range;
     win.filterMenu = undefined;
     win.dateError = undefined;
     win.datePick = undefined;
-    win.modelKey = undefined;
-    if (win.view === "limits") win.view = "cost";
-    if (win.view !== "limits") requestUsage();
+    if (changedRange) clearSelection();
+    if (changedRange) requestUsage();
     else bump();
   }
 
   function pickScope(scopeMode) {
+    var changedScope = scopeMode !== win.scopeMode;
     win.scopeMode = scopeMode;
     win.filterMenu = undefined;
     win.dateError = undefined;
     win.datePick = undefined;
-    win.modelKey = undefined;
-    if (win.view === "limits") win.view = "cost";
-    if (win.view !== "limits") requestUsage();
+    if (changedScope) clearSelection();
+    if (changedScope) requestUsage();
     else bump();
   }
 
   function pickProvider(value) {
+    if (win.providerId !== (value || undefined)) clearSelection();
     win.providerId = value ? value : undefined;
     win.filterMenu = undefined;
     win.modelKey = undefined;
@@ -710,6 +867,7 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   function openDatePicker(field) {
+    win.filterMenu = undefined;
     var current = field === "from" ? win.from : win.to;
     if (win.datePick === field) {
       win.datePick = undefined;
@@ -749,6 +907,11 @@ module.exports = plugin.defineWindow(function (ctx) {
       return;
     }
     win.dateError = undefined;
+    if (win.from === nextFrom && win.to === nextTo) {
+      bump();
+      return;
+    }
+    clearSelection();
     win.from = nextFrom;
     win.to = nextTo;
     requestUsage();
@@ -803,7 +966,9 @@ module.exports = plugin.defineWindow(function (ctx) {
     } else {
       track.w = width || 96;
     }
-    return ui.box(track, [ui.box({ h: 6, w: pct + "%", fill: fill, radius: 3 })]);
+    return ui.box(track, [
+      ui.box({ h: 6, w: model.shownPercent(settings.words, pct) + "%", fill: fill, radius: 3 }),
+    ]);
   }
 
   function stateLine(settings, text, isError) {
@@ -815,14 +980,20 @@ module.exports = plugin.defineWindow(function (ctx) {
     });
   }
 
-  function loadingBlock(text) {
-    return ui.col({ pad: 12, gap: 8, align: "center" }, [ui.shimmer(text, { size: 12 })]);
+  function loadingBlock(view, text) {
+    var label = motion(view) && typeof ui.shimmer === "function" ? ui.shimmer : ui.text;
+    return ui.col({ key: "usage-loading", pad: 14, gap: 10, w: "full" }, [
+      label(text, { size: 12, color: "text-base" }),
+      ui.col({ pad: 12, gap: 10, radius: 8, fill: "surface-1", w: "full" }, [
+        ui.box({ w: "34%", h: 10, radius: 5, fill: "surface-3" }),
+        ui.box({ w: "62%", h: 20, radius: 6, fill: "surface-3" }),
+        ui.box({ w: "87%", h: 6, radius: 3, fill: "surface-3" }),
+      ]),
+    ]);
   }
 
   function failureBlock(view, text, onRetry, compact) {
-    var children = [
-      ui.text(text, { size: 12, color: "status-danger", truncate: true, wrap: true }),
-    ];
+    var children = [ui.text(text, { size: 12, color: "status-danger", wrap: true })];
     if (onRetry) {
       children.push(
         ui.button({
@@ -846,7 +1017,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     ) {
       return t("window.unavailable");
     }
-    return entry.failure;
+    return t("dash.failed");
   }
 
   function rowLine(view, settings, row, options) {
@@ -858,12 +1029,16 @@ module.exports = plugin.defineWindow(function (ctx) {
       reset = "";
     }
     var children = [];
+    if (row.level === "low" || row.level === "warning") {
+      children.push(ui.text("⚠", { size: 11, color: roleColor(settings, "warning") }));
+    }
     if (opts.showName !== false) {
       children.push(
         ui.text(row.name, {
           size: opts.size || 12,
           color: roleColor(settings, "label", row.percent, row.paceLevel),
-          w: opts.nameWidth || 76,
+          w: opts.nameWidth || 68,
+          shrink: true,
           truncate: true,
           noWrap: true,
         }),
@@ -878,7 +1053,8 @@ module.exports = plugin.defineWindow(function (ctx) {
       ui.text(value, {
         size: opts.size || 12,
         color: roleColor(settings, "percent", row.percent, row.paceLevel),
-        w: opts.valueWidth || 76,
+        weight: "semibold",
+        shrink: false,
         textAlign: "end",
         noWrap: true,
       }),
@@ -888,10 +1064,8 @@ module.exports = plugin.defineWindow(function (ctx) {
         ui.text(reset, {
           size: 11,
           color: roleColor(settings, "reset", row.percent, row.paceLevel),
-          w: opts.resetWidth || 64,
           textAlign: "end",
-          truncate: true,
-          noWrap: true,
+          wrap: true,
         }),
       );
     }
@@ -902,8 +1076,7 @@ module.exports = plugin.defineWindow(function (ctx) {
           size: 10,
           color: roleColor(settings, "warning"),
           pl: 2,
-          wrap: false,
-          truncate: true,
+          wrap: true,
         }),
       );
     }
@@ -941,6 +1114,8 @@ module.exports = plugin.defineWindow(function (ctx) {
         size: 12,
         weight: "semibold",
         color: roleColor(settings, "provider"),
+        truncate: true,
+        shrink: true,
         noWrap: true,
       }),
     ];
@@ -953,6 +1128,12 @@ module.exports = plugin.defineWindow(function (ctx) {
           truncate: true,
         }),
       );
+    }
+    if (stateIsError) {
+      return ui.col({ gap: 3, pb: 2 }, [
+        ui.row({ gap: 6, align: "center" }, children),
+        ui.text("⚠ " + stateText, { size: 11, color: roleColor(settings, "error"), wrap: true }),
+      ]);
     }
     if (stateText) {
       children.push(ui.spacer());
@@ -974,7 +1155,7 @@ module.exports = plugin.defineWindow(function (ctx) {
           true,
         );
       }
-      return loadingBlock(t("panel.loading"));
+      return loadingBlock(view, t("panel.loading"));
     }
     var settings = model.settingsOf(snapshot);
     var open = panelOpen.Get() !== false;
@@ -982,7 +1163,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     var foldedGroups = open
       ? []
       : settings.collapsed.show
-        ? model.pickedGroups(snapshot, settings, "collapsed", nowMs)
+        ? model.pickedGroups(snapshot, settings, "collapsed", nowMs, { percent: "words" })
         : [];
     var counts = open ? undefined : model.providerCounts(foldedGroups);
     var title;
@@ -1064,8 +1245,10 @@ module.exports = plugin.defineWindow(function (ctx) {
       for (var f = 0; f < foldedGroups.length; f++) {
         var picked = foldedGroups[f];
         var children = [
-          ui.text(picked.title, {
+          ui.text(warningMark(picked) + picked.title, {
             size: 12,
+            truncate: true,
+            shrink: true,
             color: roleColor(settings, "provider", picked.row ? picked.row.percent : undefined),
             noWrap: true,
           }),
@@ -1089,8 +1272,10 @@ module.exports = plugin.defineWindow(function (ctx) {
             children.push(progressBar(settings, pickedRow.percent, pickedRow.paceLevel, true));
           }
           children.push(
-            ui.text(pickedRow.name + " " + value, {
+            ui.text(value, {
               size: 11,
+              weight: "semibold",
+              shrink: false,
               color: roleColor(settings, "percent", pickedRow.percent, pickedRow.paceLevel),
               noWrap: true,
             }),
@@ -1115,15 +1300,6 @@ module.exports = plugin.defineWindow(function (ctx) {
           }
         }
         var foldBlock = [ui.row({ gap: 6, align: "center", py: 2 }, children)];
-        if (picked.row && picked.row.pace) {
-          foldBlock.push(
-            ui.text(picked.row.pace.words, {
-              size: 10,
-              color: roleColor(settings, "warning"),
-              truncate: true,
-            }),
-          );
-        }
         body.push(
           ui.col(
             {
@@ -1167,6 +1343,20 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   // --- titlebar pill -------------------------------------------------------------------------
 
+  function warningMark(group) {
+    var tone = model.groupTone(group);
+    return tone === "warning" || tone === "danger" ? "⚠ " : "";
+  }
+
+  function pillLabel(group) {
+    var name = group.title.length > 16 ? group.title.slice(0, 15) + "…" : group.title;
+    if (group.row && group.row.percent !== undefined) return name + " " + group.row.value;
+    if (group.error) return name;
+    return (
+      name + " " + (group.unchecked ? t("panel.notChecked") : group.row ? group.row.value : "")
+    );
+  }
+
   function titlebarView() {
     var scope = routedScope();
     var entry = entryFor(scope.directory, scope.sessionID);
@@ -1175,18 +1365,18 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (!snapshot) return null;
     var settings = model.settingsOf(snapshot);
     if (!settings.collapsed.show) return null;
-    var groups = model.pickedGroups(snapshot, settings, "collapsed", nowMs);
+    var groups = model.pickedGroups(snapshot, settings, "collapsed", nowMs, { percent: "words" });
     if (groups.length === 0) return null;
     var texts = [];
     for (var i = 0; i < groups.length && i < TITLEBAR_PROVIDERS; i++) {
-      texts.push(model.pickedText(groups[i], t("panel.notChecked")));
+      texts.push(pillLabel(groups[i]));
     }
     var text = texts.join(" · ");
     var more = groups.length - TITLEBAR_PROVIDERS;
     var label = more > 0 ? t("titlebar.more", { text: text, count: more }) : text;
     var alert = false;
     for (var g = 0; g < groups.length; g++) {
-      if (groups[g].error !== undefined || (groups[g].row && groups[g].row.level === "low")) {
+      if (warningMark(groups[g])) {
         alert = true;
         break;
       }
@@ -1224,9 +1414,9 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (!pick) return null;
     var tone = model.groupTone(pick);
     var view = {
-      label: model.pickedText(pick, t("panel.notChecked"), true),
+      label: warningMark(pick) + pillLabel(pick),
       icon: "status",
-      title: t("composer.title"),
+      title: t("composer.title") + " · " + model.pickedText(pick, t("panel.notChecked"), true),
     };
     if (tone) view.tone = tone;
     return view;
@@ -1234,7 +1424,7 @@ module.exports = plugin.defineWindow(function (ctx) {
 
   // --- status strip --------------------------------------------------------------------------
 
-  function stripItemText(group, detail) {
+  function stripItemText(group, detail, settings) {
     var state;
     if (!group.row || group.row.percent === undefined) {
       state =
@@ -1252,7 +1442,8 @@ module.exports = plugin.defineWindow(function (ctx) {
     }
     return {
       title: group.title,
-      rowName: row.name,
+      warning: warningMark(group),
+      word: settings.words.percent === "used" ? "" : model.percentWord(settings.words),
       value: value,
       reset: reset,
       pace: row.pace ? row.pace.words : "",
@@ -1264,11 +1455,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     };
   }
 
-  function estimateStripWidth(group, detail) {
-    var info = stripItemText(group, detail);
+  function estimateStripWidth(group, detail, settings) {
+    var info = stripItemText(group, detail, settings);
     if (info.kind === "plain") return Math.ceil(info.text.length * 6.4) + 12;
     var width = Math.ceil(info.title.length * 6.2);
-    if (info.rowName && detail === "full") width += Math.ceil(info.rowName.length * 6) + 4;
+    if (info.warning) width += 18;
+    if (info.word) width += Math.ceil(info.word.length * 6) + 5;
     if (info.hasBar) width += 52 + 5;
     width += Math.ceil(info.value.length * 6.2) + 5;
     if (info.hasReset && info.reset) width += Math.ceil(info.reset.length * 5.6) + 5;
@@ -1276,12 +1468,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     return width + 12;
   }
 
-  function stripWidths(groups) {
+  function stripWidths(groups, settings) {
     var widths = { full: [], bar: [], reset: [], numbers: [] };
     var details = model.STRIP_DETAILS;
     for (var d = 0; d < details.length; d++) {
       for (var i = 0; i < groups.length; i++) {
-        widths[details[d]].push(estimateStripWidth(groups[i], details[d]));
+        widths[details[d]].push(estimateStripWidth(groups[i], details[d], settings));
       }
     }
     return widths;
@@ -1297,7 +1489,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       room = 760;
     }
     return model.stripLayout({
-      widths: stripWidths(groups),
+      widths: stripWidths(groups, settings),
       separator: Math.ceil(settings.layout.separator.length * 6.2),
       previous: 28,
       next: 58,
@@ -1308,7 +1500,7 @@ module.exports = plugin.defineWindow(function (ctx) {
   }
 
   function stripItem(view, settings, group, detail, scope) {
-    var info = stripItemText(group, detail);
+    var info = stripItemText(group, detail, settings);
     var children = [];
     if (info.kind === "plain") {
       children.push(
@@ -1320,9 +1512,13 @@ module.exports = plugin.defineWindow(function (ctx) {
         }),
       );
     } else {
+      if (info.warning)
+        children.push(ui.text("⚠", { size: 12, color: roleColor(settings, "warning") }));
       children.push(
         ui.text(info.title, {
           size: 12,
+          truncate: true,
+          shrink: true,
           color: roleColor(settings, "statusName", info.percent, info.paceLevel),
           noWrap: true,
         }),
@@ -1335,10 +1531,16 @@ module.exports = plugin.defineWindow(function (ctx) {
       children.push(
         ui.text(info.value, {
           size: 12,
+          weight: "semibold",
+          shrink: false,
           color: roleColor(settings, "percent", info.percent, info.paceLevel),
           noWrap: true,
         }),
       );
+      if (info.word)
+        children.push(
+          ui.text(info.word, { size: 11, color: "text-weak", noWrap: true, shrink: false }),
+        );
       if (info.hasReset && info.reset) {
         children.push(
           ui.text(info.reset, {
@@ -1361,6 +1563,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     return ui.row(
       {
         key: "quota-strip-" + group.id,
+        shrink: true,
         role: "button",
         label: group.title,
         hover: "surface-hover",
@@ -1371,7 +1574,7 @@ module.exports = plugin.defineWindow(function (ctx) {
         gap: 5,
         align: "center",
         onPress: function () {
-          openUsageFor(scope, { scoped: true });
+          openUsageFor(scope, { scoped: true, view: "limits" });
         },
       },
       children,
@@ -1475,7 +1678,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       options.push({ value: list[i][0], label: list[i][1] });
       if (list[i][0] === providerId) exists = true;
     }
-    if (providerId && !exists) options.push({ value: providerId, label: providerId });
+    if (providerId && !exists) options.push({ value: providerId, label: t("dash.filtered") });
     return { options: options, picked: exists || !providerId ? providerId : undefined };
   }
 
@@ -1490,6 +1693,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     var props = {
       key: key + "-trigger",
       text: filterLabel(options, value) + " ▾",
+      help: label + ": " + filterLabel(options, value),
       size: "small",
       variant: open ? "primary" : "outline",
       pressed: open === true,
@@ -1522,9 +1726,11 @@ module.exports = plugin.defineWindow(function (ctx) {
         }),
       );
     }
-    return ui.col(
+    return ui.frame(
       {
         key: "filter-panel-" + key,
+        focusGroup: true,
+        focusReturn: "usage-" + key + "-trigger",
         fill: "surface-1",
         border: "border-weak",
         radius: 8,
@@ -1544,6 +1750,9 @@ module.exports = plugin.defineWindow(function (ctx) {
     var props = {
       key: opts.key,
       text: label,
+      help: opts.help || label,
+      grow: opts.grow,
+      w: opts.grow ? 0 : undefined,
       size: "small",
       variant: pressed ? "primary" : "ghost",
       pressed: pressed === true,
@@ -1554,13 +1763,78 @@ module.exports = plugin.defineWindow(function (ctx) {
     return ui.button(props);
   }
 
-  function renderHeader(view, snapshot, report) {
+  // Only localized labels and formatted numbers can enter the clipboard. Do not
+  // serialize a report, provider name, model, session, account or server message.
+  function copyButton(entry, report, providerId, compact) {
+    var tab = win.view;
+    var selection = state;
+    var snapshot = entry.snapshot;
+    var answer = win.answered;
+    var limits = tab === "limits";
+    var disabled =
+      !System ||
+      typeof System.CopyText !== "function" ||
+      (limits ? !snapshot || !!entry.failure : !report || win.loading || !!win.error);
+    return ui.button({
+      key: "usage-copy",
+      text: t("dash.copy"),
+      icon: compact ? undefined : "copy",
+      help: t("dash.copyHelp"),
+      variant: "ghost",
+      size: "small",
+      disabled: disabled,
+      onPress: function () {
+        if (disabled || !win.open || tab !== win.view || selection !== state) return;
+        var lines = [t(VIEW_KEYS[tab])];
+        if (providerId) lines.push(t("dash.filtered"));
+        if (limits) {
+          if (entry.snapshot !== snapshot || entry.failure) return;
+          var cards = model.limitCards(snapshot, model.displayOf(snapshot), nowMs, providerId);
+          var lowest = 101;
+          for (var i = 0; i < cards.length; i++) {
+            for (var j = 0; j < cards[i].rows.length; j++) {
+              var pct = cards[i].rows[j].percent;
+              if (Number.isFinite(pct)) lowest = Math.min(lowest, model.clampPercent(pct));
+            }
+          }
+          if (lowest > 100) return;
+          lines.push(t("dash.remaining") + ": " + Math.round(lowest) + "%");
+        } else {
+          if (
+            win.error ||
+            win.loading ||
+            answer !== win.answered ||
+            answer.requestKey !== JSON.stringify([win.scope.directory, usageQuestion()])
+          )
+            return;
+          var totals = model.usageView(report, "cost", providerId, snapshot);
+          if (!Number.isFinite(totals.costUsd) || !Number.isFinite(totals.tokens.processed)) return;
+          if (answer.scopeMode === "all") lines.push(t("scope.all"));
+          lines.push(reportRangeLabel(answer));
+          lines.push(t("usage.apiEstimate") + ": " + model.formatUsd(totals.costUsd));
+          lines.push(
+            t("usage.processedTokens") + ": " + model.formatTokens(totals.tokens.processed),
+          );
+          if (totals.unpricedShare > 0)
+            lines.push(t("usage.unpriced", { share: model.formatShare(totals.unpricedShare) }));
+        }
+        try {
+          System.CopyText(lines.join("\n"));
+        } catch {
+          Toast.Show({ title: t("dash.copyFailed"), duration: 3 });
+          return;
+        }
+        Toast.Show({ title: t("dash.copied"), duration: 2 });
+      },
+    });
+  }
+
+  function renderHeader(view, entry, report, width) {
+    var snapshot = entry.snapshot;
+    var compact = width < 540;
+    var available = width - 28;
     var providerInfo = usageProviderOptions(win.view, report, snapshot, win.providerId);
-    var viewOptions = [];
     var i;
-    for (i = 0; i < VIEWS.length; i++) {
-      viewOptions.push({ value: VIEWS[i], label: t(VIEW_KEYS[VIEWS[i]]) });
-    }
     var scopeOptions = [];
     for (i = 0; i < SCOPES.length; i++) {
       scopeOptions.push({ value: SCOPES[i], label: t(SCOPE_KEYS[SCOPES[i]]) });
@@ -1581,27 +1855,61 @@ module.exports = plugin.defineWindow(function (ctx) {
               pickView(picked);
             };
           })(VIEWS[i]),
-          { key: "usage-view-" + VIEWS[i] },
+          {
+            key: "usage-view-" + VIEWS[i],
+            grow: 1,
+            help: t("dash.navHelp", { name: t(VIEW_KEYS[VIEWS[i]]) }),
+          },
         ),
       );
     }
-    var titleRow = ui.row({ gap: 8, align: "center", w: "full" }, [
-      ui.text(t("window.title"), { size: 15, weight: "bold", color: "text-strong" }),
+    var tabs = ui.frame(
+      {
+        key: "usage-tabs",
+        role: "tablist",
+        label: t("window.title"),
+        focusGroup: true,
+        direction: compact ? "col" : "row",
+        gap: 2,
+        pad: 3,
+        w: "full",
+        radius: 8,
+        fill: "surface-1",
+        border: "border-weak",
+      },
+      compact
+        ? [
+            ui.row({ gap: 2, w: "full" }, viewButtons.slice(0, 3)),
+            ui.row({ gap: 2, w: "full" }, viewButtons.slice(3)),
+          ]
+        : viewButtons,
+    );
+    var busy = win.refreshing || (win.view !== "limits" && win.loading);
+    var titleRow = ui.row({ gap: 4, align: "center", w: "full", wrap: true }, [
+      ui.text(compact ? t("command.quota") : t("window.title"), {
+        size: 14,
+        weight: "semibold",
+        color: "text-strong",
+      }),
       ui.spacer(),
+      copyButton(entry, report, win.view === "overview" ? undefined : providerInfo.picked, compact),
       ui.button({
         key: "usage-refresh",
-        text: t("window.refresh"),
+        text: compact ? undefined : t("window.refresh"),
+        label: t("window.refresh"),
+        help: t("window.refresh"),
         icon: "refresh",
         size: "small",
         variant: "ghost",
-        loading: win.refreshing || (win.view !== "limits" && win.loading),
-        disabled: win.refreshing,
+        loading: motion(view) && busy,
+        disabled: busy,
         onPress: function () {
           refreshUsageWindow();
         },
       }),
       ui.button({
         key: "usage-close",
+        help: t("model.close"),
         text: t("model.close"),
         size: "small",
         variant: "ghost",
@@ -1610,45 +1918,55 @@ module.exports = plugin.defineWindow(function (ctx) {
         },
       }),
     ]);
-    var controls = ui.row({ gap: 8, align: "end", wrap: true, w: "full" }, [
-      headerFilter(
-        "usage-provider",
-        t("provider.filter"),
-        providerInfo.picked || "",
-        providerInfo.options,
-        win.filterMenu === "provider",
-        function () {
-          toggleFilterMenu("provider");
-        },
-        false,
-        160,
-      ),
-      headerFilter(
-        "usage-scope",
-        t("scope.label"),
-        win.scopeMode,
-        scopeOptions,
-        win.filterMenu === "scope",
-        function () {
-          toggleFilterMenu("scope");
-        },
-        false,
-        150,
-      ),
-      headerFilter(
-        "usage-range",
-        t("range.label"),
-        win.range,
-        rangeOptions,
-        win.filterMenu === "range",
-        function () {
-          toggleFilterMenu("range");
-        },
-        win.scopeMode !== "all",
-        130,
-      ),
-    ]);
-    var rows = [titleRow, controls];
+    var filters =
+      win.view === "overview"
+        ? []
+        : [
+            headerFilter(
+              "usage-provider",
+              t("provider.filter"),
+              providerInfo.picked || "",
+              providerInfo.options,
+              win.filterMenu === "provider",
+              function () {
+                toggleFilterMenu("provider");
+              },
+              false,
+              compact ? available : 198,
+            ),
+          ];
+    if (win.view !== "limits")
+      filters.push(
+        headerFilter(
+          "usage-scope",
+          t("scope.label"),
+          win.scopeMode,
+          scopeOptions,
+          win.filterMenu === "scope",
+          function () {
+            toggleFilterMenu("scope");
+          },
+          false,
+          compact ? Math.floor((available - 8) * 0.57) : 174,
+        ),
+      );
+    if (win.view !== "limits" && win.scopeMode === "all")
+      filters.push(
+        headerFilter(
+          "usage-range",
+          t("range.label"),
+          win.range,
+          rangeOptions,
+          win.filterMenu === "range",
+          function () {
+            toggleFilterMenu("range");
+          },
+          false,
+          compact ? Math.floor((available - 8) * 0.43) : 150,
+        ),
+      );
+    var controls = ui.row({ gap: 8, align: "end", wrap: true, w: "full" }, filters);
+    var rows = [titleRow, tabs, controls];
     if (win.filterMenu === "provider") {
       rows.push(
         filterOptionsPanel(
@@ -1680,8 +1998,6 @@ module.exports = plugin.defineWindow(function (ctx) {
         }),
       );
     }
-    var viewRow = ui.row({ gap: 4, align: "center", wrap: true }, viewButtons);
-    rows.push(viewRow);
     if (win.view !== "limits" && win.scopeMode === "all" && win.range === "between") {
       rows.push(
         ui.row({ gap: 8, align: "center", wrap: true }, [
@@ -1711,31 +2027,68 @@ module.exports = plugin.defineWindow(function (ctx) {
       );
       if (win.datePick) {
         var monthText = win.pickMonth || (win.datePick === "from" ? win.from : win.to).slice(0, 7);
-        var dayButtons = [];
-        var totalDays = daysInMonth(monthText);
-        var selectedDay = win.datePick === "from" ? win.from : win.to;
-        for (var day = 1; day <= totalDays; day++) {
-          var dayText = day < 10 ? "0" + day : String(day);
-          var dayValue = monthText + "-" + dayText;
-          dayButtons.push(
-            ui.button({
-              key: "date-day-" + day,
-              text: String(day),
-              size: "small",
-              variant: selectedDay === dayValue ? "primary" : "ghost",
-              pressed: selectedDay === dayValue,
-              onPress: (function (field, value) {
-                return function () {
-                  pickUsageDate(field, value);
-                };
-              })(win.datePick, dayValue),
+        var year = Number(monthText.slice(0, 4));
+        var month = Number(monthText.slice(5));
+        var monthName = t("range.month." + month);
+        var firstWeekday = new Date(year, month - 1, 1).getDay();
+        var weekdays = [];
+        for (var weekday = 0; weekday < 7; weekday++) {
+          weekdays.push(
+            ui.text(t("range.weekday." + weekday), {
+              key: "date-weekday-" + weekday,
+              w: 0,
+              grow: 1,
+              size: 11,
+              textAlign: "center",
+              color: "text-weak",
             }),
           );
         }
+        var weeks = [ui.row({ gap: 4, w: "full" }, weekdays)];
+        var cells = [];
+        var totalDays = daysInMonth(monthText);
+        var selectedDay = win.datePick === "from" ? win.from : win.to;
+        var cellCount = Math.ceil((firstWeekday + totalDays) / 7) * 7;
+        for (var index = 0; index < cellCount; index++) {
+          var day = index - firstWeekday + 1;
+          if (day < 1 || day > totalDays) {
+            cells.push(ui.box({ w: 0, grow: 1 }));
+          } else {
+            var dayText = day < 10 ? "0" + day : String(day);
+            var dayValue = monthText + "-" + dayText;
+            var endpoint = dayValue === win.from || dayValue === win.to;
+            cells.push(
+              ui.col({ w: 0, grow: 1 }, [
+                ui.button({
+                  key: "date-day-" + day,
+                  w: "full",
+                  label:
+                    (dayValue === win.from ? t("range.from") + " " : "") +
+                    (dayValue === win.to ? t("range.to") + " " : "") +
+                    dayValue,
+                  text: String(day),
+                  size: "small",
+                  variant: selectedDay === dayValue ? "primary" : endpoint ? "outline" : "ghost",
+                  pressed: endpoint,
+                  onPress: (function (field, value) {
+                    return function () {
+                      pickUsageDate(field, value);
+                    };
+                  })(win.datePick, dayValue),
+                }),
+              ]),
+            );
+          }
+          if (cells.length === 7) {
+            weeks.push(ui.row({ gap: 4, w: "full" }, cells));
+            cells = [];
+          }
+        }
         rows.push(
-          ui.col(
+          ui.frame(
             {
               key: "date-picker",
+              focusReturn: "usage-" + win.datePick,
               fill: "surface-1",
               border: "border-weak",
               radius: 8,
@@ -1747,6 +2100,7 @@ module.exports = plugin.defineWindow(function (ctx) {
               ui.row({ gap: 6, align: "center", w: "full" }, [
                 ui.button({
                   key: "date-prev",
+                  label: t("range.previousMonth"),
                   text: "‹",
                   size: "small",
                   variant: "ghost",
@@ -1755,7 +2109,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                     bump();
                   },
                 }),
-                ui.text(monthText, {
+                ui.text(monthName + " " + year, {
                   key: "date-month",
                   size: 12,
                   weight: "semibold",
@@ -1765,6 +2119,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                 }),
                 ui.button({
                   key: "date-next",
+                  label: t("range.nextMonth"),
                   text: "›",
                   size: "small",
                   variant: "ghost",
@@ -1774,7 +2129,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                   },
                 }),
               ]),
-              ui.row({ gap: 4, wrap: true, w: "full" }, dayButtons),
+              ui.col({ gap: 3, w: "full" }, weeks),
               ui.row({ gap: 6, align: "center", wrap: true, w: "full" }, [
                 ui.button({
                   key: "date-today",
@@ -1787,7 +2142,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                 }),
                 ui.button({
                   key: "date-month-start",
-                  text: "1 " + monthText,
+                  text: "1 " + monthName,
                   size: "small",
                   variant: "ghost",
                   onPress: function () {
@@ -1803,189 +2158,17 @@ module.exports = plugin.defineWindow(function (ctx) {
     if (win.dateError) {
       rows.push(ui.text(win.dateError, { size: 11, color: "status-danger", wrap: true }));
     }
-    return ui.col({ px: 14, pt: 34, pb: 10, gap: 8, w: "full" }, rows);
+    return ui.col({ px: 14, pt: 34, pb: 10, gap: compact ? 6 : 8, w: "full" }, rows);
   }
 
-  function limitRowNode(view, settings, row) {
-    var children = [];
-    var name = ui.text(row.name, {
-      size: 12,
-      color: roleColor(settings, "label", row.percent, row.paceLevel),
-      w: 92,
-      truncate: true,
-      noWrap: true,
-    });
-    children.push(name);
-    if (row.percent === undefined) {
-      children.push(ui.spacer());
-      children.push(
-        ui.text(row.value || "", {
-          size: 12,
-          color: roleColor(settings, "value"),
-          noWrap: true,
-        }),
-      );
-      return ui.row({ gap: 8, align: "center", py: 3 }, children);
-    }
-    children.push(progressBar(settings, row.percent, row.paceLevel, true));
-    var value = row.value || "";
-    var reset = row.reset || "";
-    if (reset.charAt(0) === "/") {
-      value = value + reset;
-      reset = "";
-    }
-    children.push(
-      ui.text(value, {
-        size: 12,
-        color: roleColor(settings, "percent", row.percent, row.paceLevel),
-        w: 88,
-        textAlign: "end",
-        noWrap: true,
-      }),
-    );
-    children.push(
-      ui.text(reset, {
-        size: 11,
-        color: roleColor(settings, "reset", row.percent, row.paceLevel),
-        w: 64,
-        textAlign: "end",
-        truncate: true,
-        noWrap: true,
-      }),
-    );
-    var out = [ui.row({ gap: 6, align: "center", py: 3 }, children)];
-    if (row.pace) {
-      out.push(
-        ui.text(row.pace.words, {
-          size: 10,
-          color: roleColor(settings, "warning"),
-          pl: 2,
-          truncate: true,
-        }),
-      );
-    }
-    return ui.col({ gap: 0 }, out);
-  }
-
-  function limitCardNode(view, settings, card) {
-    var headerChildren = [
-      ui.text(card.name, {
-        size: 13,
-        weight: "semibold",
-        color: roleColor(settings, "provider"),
-        noWrap: true,
-      }),
-    ];
-    if (card.account) {
-      headerChildren.push(
-        ui.text(card.account, {
-          size: 11,
-          color: roleColor(settings, "account"),
-          noWrap: true,
-          truncate: true,
-        }),
-      );
-    }
-    if (card.current) {
-      headerChildren.push(
-        ui.text("· " + t("limits.current"), {
-          size: 10,
-          color: "status-success",
-          noWrap: true,
-        }),
-      );
-    }
-    headerChildren.push(ui.spacer());
-    if (card.checked) {
-      headerChildren.push(
-        ui.text(card.checked, {
-          size: 10,
-          color: "text-weak",
-          noWrap: true,
-          truncate: true,
-        }),
-      );
-    }
-    var children = [ui.row({ gap: 6, align: "center", w: "full" }, headerChildren)];
-    if (card.error) {
-      children.push(
-        ui.text(card.error, {
-          size: 11,
-          color: roleColor(settings, "error"),
-          truncate: true,
-        }),
-      );
-    }
-    if (card.rows.length === 0) {
-      children.push(ui.text(t("panel.notChecked"), { size: 11, color: "text-weak" }));
-    } else {
-      var rows = [];
-      for (var i = 0; i < card.rows.length; i++) {
-        rows.push(limitRowNode(view, settings, card.rows[i]));
-      }
-      children.push(ui.col({ gap: 0, w: "full" }, rows));
-    }
-    return ui.col(
-      {
-        fill: "surface-1",
-        border: "border-weak",
-        radius: 8,
-        pad: 12,
-        gap: 4,
-        w: "full",
-      },
-      children,
-    );
-  }
-
-  function limitsNode(view, snapshot, providerId) {
-    var display = model.displayOf(snapshot);
-    var settings = model.settingsOf(snapshot);
-    var providerInfo = usageProviderOptions("limits", undefined, snapshot, providerId);
-    var effectiveProvider = providerInfo.picked;
-    var cards = model.limitCards(snapshot, display, nowMs, effectiveProvider);
-    var nodes = [];
-    if (cards.length === 0) {
-      nodes.push(ui.text(t("limits.none"), { size: 12, color: "text-weak", py: 8 }));
-    } else {
-      for (var i = 0; i < cards.length; i++) {
-        nodes.push(limitCardNode(view, settings, cards[i]));
-      }
-    }
-    var strip = model.sessionStrip(snapshot, display.words);
-    if (strip) {
-      var parts = [
-        ui.text(strip.tree ? t("limits.sessionTree") : t("limits.session"), {
-          size: 11,
-          weight: "semibold",
-          color: roleColor(settings, "label"),
-        }),
-        ui.text(t("limits.input") + " " + strip.input, { size: 11, color: "text-weak" }),
-        ui.text(t("limits.cached") + " " + strip.cached, { size: 11, color: "text-weak" }),
-        ui.text(t("limits.output") + " " + strip.output, { size: 11, color: "text-weak" }),
-      ];
-      nodes.push(
-        ui.row(
-          {
-            fill: "surface-1",
-            border: "border-weak",
-            radius: 8,
-            pad: 10,
-            gap: 10,
-            wrap: true,
-            align: "center",
-            w: "full",
-          },
-          parts,
-        ),
-      );
-    }
-    return ui.col({ pad: 14, gap: 10, w: "full" }, nodes);
+  function bentoGroup(key, wide, children) {
+    var props = { key: key, gap: 10, w: "full" };
+    return wide ? ui.row(props, children) : ui.col(props, children);
   }
 
   function usageMetricRow(label, value) {
     return ui.row({ gap: 8, align: "center", w: "full", py: 2 }, [
-      ui.text(label, { size: 12, color: "text-weak", grow: 1 }),
+      ui.text(label, { size: 12, color: "text-base", grow: 1 }),
       ui.text(value, { size: 12, color: "text-base", noWrap: true }),
     ]);
   }
@@ -2019,9 +2202,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     for (var i = 0; i < metrics.length; i++) {
       metricNodes.push(usageMetricRow(metrics[i][0], metrics[i][1]));
     }
-    return ui.col(
+    return ui.frame(
       {
         key: "model-detail",
+        focusReturn: "usage-model-" + detail.key,
+        layout: motion(view) || undefined,
+        enter: motion(view) ? "fade slide-up spring:0.2" : undefined,
         fill: "surface-1",
         border: "border-weak",
         radius: 8,
@@ -2064,7 +2250,13 @@ module.exports = plugin.defineWindow(function (ctx) {
     );
   }
 
-  function usageReportNode(view, report, mode, providerId, answered, snapshot) {
+  function usageReportNode(opts, answered) {
+    var view = opts.view;
+    var report = opts.report;
+    var mode = opts.mode;
+    var providerId = opts.providerId;
+    var snapshot = opts.snapshot;
+    var width = opts.width;
     var reportView = model.usageView(report, mode, providerId, snapshot);
     var cost = mode === "cost";
     var formatValue = cost ? model.formatUsd : model.formatTokens;
@@ -2076,62 +2268,144 @@ module.exports = plugin.defineWindow(function (ctx) {
       nodes.push(ui.text(t("usage.empty"), { size: 12, color: "text-weak", py: 8 }));
       return ui.col({ pad: 14, gap: 10, w: "full" }, nodes);
     }
-    nodes.push(
-      ui.col({ fill: "surface-1", border: "border-weak", radius: 8, pad: 12, gap: 2, w: "full" }, [
-        ui.text(totalText, { size: 24, weight: "bold", color: "text-strong" }),
-        ui.text((cost ? t("usage.apiEstimate") : t("usage.processed")) + " · " + rangeLabel, {
-          size: 11,
-          color: "text-weak",
-        }),
-      ]),
-    );
+    var wide = width >= 540;
+    var split = wide && reportView.providers.length > 0 && reportView.providers.length <= 3;
+    var hero = [
+      ui.text(cost ? t("usage.apiEstimate") : t("usage.processedTokens"), {
+        size: 12,
+        weight: "semibold",
+        color: "text-base",
+      }),
+      opts.motion && typeof ui.metric === "function"
+        ? ui.metric({
+            key: "usage-number",
+            value: reportView.total,
+            text: totalText,
+            animate: true,
+            size: 27,
+            weight: "bold",
+            color: "text-strong",
+          })
+        : ui.text(totalText, {
+            key: "usage-number",
+            size: 27,
+            weight: "bold",
+            color: "text-strong",
+          }),
+    ];
+    if (rangeLabel) hero.push(ui.text(rangeLabel, { size: 11, color: "text-base" }));
+    if (reportView.unpricedShare > 0) {
+      hero.push(
+        ui.text(
+          "⚠ " + t("usage.unpriced", { share: model.formatShare(reportView.unpricedShare) }),
+          {
+            key: "usage-unpriced",
+            size: 11,
+            color: "text-strong",
+            wrap: true,
+          },
+        ),
+      );
+    }
+    var summary = [
+      ui.col(
+        {
+          key: "usage-total",
+          fill: "surface-1",
+          border: "border-weak",
+          radius: 8,
+          pad: 12,
+          gap: 4,
+          justify: "center",
+          w: split ? Math.floor((width - 38) * 0.4) : "full",
+        },
+        hero,
+      ),
+    ];
 
     if (reportView.providers.length > 0) {
-      var providerRows = [];
+      var providerRows = [
+        ui.text(t("usage.providerShare"), {
+          size: 12,
+          weight: "semibold",
+          color: "text-strong",
+          pb: 4,
+        }),
+      ];
       for (var p = 0; p < reportView.providers.length; p++) {
         var line = reportView.providers[p];
         var shareText = model.formatShare(line.share);
-        var detail = cost
-          ? t("usage.costShare", { share: shareText, tokens: model.formatTokens(line.tokens) })
-          : t("usage.tokenShare", { share: shareText, cost: model.formatUsd(line.costUsd) });
         var colorToken = USAGE_SERIES_TOKENS[line.color] || "accent";
         var nameChildren = [
-          ui.box({ w: 8, h: 8, radius: 4, fill: colorToken }),
           ui.text(line.name, {
             size: 12,
             weight: "semibold",
             color: "text-base",
             truncate: true,
+            noWrap: true,
             grow: 1,
           }),
-          ui.text(formatValue(cost ? line.costUsd : line.tokens), {
-            size: 12,
-            color: "text-base",
-            noWrap: true,
-          }),
-        ];
-        providerRows.push(
-          ui.col({ gap: 1, py: 3, w: "full" }, [
-            ui.row({ gap: 6, align: "center", w: "full" }, nameChildren),
-            ui.text(detail + (line.unpricedTokens > 0 ? " · " + t("usage.noPrice") : ""), {
-              size: 10,
-              color: "text-weak",
-              pl: 14,
-              truncate: true,
+          ui.box({ w: "24%", h: 6, fill: "surface-3", radius: 3 }, [
+            ui.box({
+              w: Math.min(100, Math.max(0, line.share * 100)) + "%",
+              layout: opts.motion || undefined,
+              h: 6,
+              fill: colorToken,
+              radius: 3,
             }),
           ]),
+          ui.text(shareText, {
+            size: 11,
+            color: "text-base",
+            w: 45,
+            textAlign: "end",
+            noWrap: true,
+          }),
+          ui.text(
+            cost && line.tokens > 0 && line.unpricedTokens === line.tokens
+              ? t("usage.noPrice")
+              : formatValue(cost ? line.costUsd : line.tokens),
+            {
+              size: 12,
+              weight: "semibold",
+              textAlign: "end",
+              w: 68,
+              shrink: false,
+              color: "text-base",
+              noWrap: true,
+            },
+          ),
+        ];
+        providerRows.push(
+          ui.row(
+            { key: "usage-provider-" + line.providerID, gap: 6, py: 3, align: "center", w: "full" },
+            nameChildren,
+          ),
         );
       }
-      nodes.push(
+      summary.push(
         ui.col(
-          { fill: "surface-1", border: "border-weak", radius: 8, pad: 12, gap: 2, w: "full" },
+          {
+            key: "usage-providers",
+            fill: "surface-1",
+            border: "border-weak",
+            radius: 8,
+            pad: 12,
+            gap: 2,
+            justify: "center",
+            grow: split ? 1 : 0,
+            w: split ? undefined : "full",
+          },
           providerRows,
         ),
       );
     }
 
+    nodes.push(bentoGroup("usage-summary", split, summary));
     var totalsRows = [
-      usageMetricRow(t("usage.processedTokens"), model.formatTokens(reportView.tokens.processed)),
+      cost
+        ? usageMetricRow(t("usage.processedTokens"), model.formatTokens(processed))
+        : usageMetricRow(t("usage.apiEstimate"), model.formatUsd(reportView.costUsd)),
       usageMetricRow(t("usage.requests"), model.formatCount(reportView.requests)),
       usageMetricRow(t("usage.cachedInput"), model.formatTokens(reportView.tokens.cachedInput)),
       usageMetricRow(t("usage.uncachedInput"), model.formatTokens(reportView.tokens.uncachedInput)),
@@ -2142,21 +2416,23 @@ module.exports = plugin.defineWindow(function (ctx) {
         usageMetricRow(t("usage.cacheSavings"), model.formatUsd(reportView.cacheSavingsUsd)),
       );
     }
-    if (reportView.unpricedShare > 0) {
-      totalsRows.push(
-        ui.text(t("usage.unpriced", { share: model.formatShare(reportView.unpricedShare) }), {
-          size: 11,
-          color: "text-weak",
-          py: 4,
-        }),
-      );
-    }
-    nodes.push(
-      ui.col({ fill: "surface-1", border: "border-weak", radius: 8, pad: 12, gap: 2, w: "full" }, [
-        ui.text(t("usage.totals"), { size: 12, weight: "semibold", color: "text-strong", pb: 4 }),
-        ui.col({ gap: 0, w: "full" }, totalsRows),
-      ]),
-    );
+    var metrics = [
+      ui.col(
+        {
+          key: "usage-totals",
+          fill: "surface-1",
+          border: "border-weak",
+          radius: 8,
+          pad: 12,
+          gap: 2,
+          w: wide ? Math.floor((width - 38) / 2) : "full",
+        },
+        [
+          ui.text(t("usage.totals"), { size: 12, weight: "semibold", color: "text-strong", pb: 4 }),
+          ui.col({ gap: 0, w: "full" }, totalsRows),
+        ],
+      ),
+    ];
 
     var shares = model.typeShares(reportView.byType);
     var typeRows = [];
@@ -2166,13 +2442,14 @@ module.exports = plugin.defineWindow(function (ctx) {
         ui.row({ gap: 8, align: "center", w: "full", py: 2 }, [
           ui.text(t("usage.type." + part.type), {
             size: 12,
-            color: "text-weak",
-            w: 90,
+            color: "text-base",
+            w: 72,
           }),
           ui.box({ grow: 1, h: 6, fill: "surface-3", radius: 3 }, [
             ui.box({
               h: 6,
               w: Math.max(0, Math.min(100, Math.round(part.share * 100))) + "%",
+              layout: opts.motion || undefined,
               fill: "accent",
               radius: 3,
             }),
@@ -2180,23 +2457,35 @@ module.exports = plugin.defineWindow(function (ctx) {
           ui.text(formatValue(part.value), {
             size: 12,
             color: "text-base",
-            w: 90,
+            w: 70,
             textAlign: "end",
             noWrap: true,
           }),
         ]),
       );
     }
-    nodes.push(
-      ui.col({ fill: "surface-1", border: "border-weak", radius: 8, pad: 12, gap: 2, w: "full" }, [
-        ui.text(cost ? t("usage.costByType") : t("usage.tokensByType"), {
-          size: 12,
-          weight: "semibold",
-          color: "text-strong",
-          pb: 4,
-        }),
-        ui.col({ gap: 0, w: "full" }, typeRows),
-      ]),
+    metrics.push(
+      ui.col(
+        {
+          key: "usage-types",
+          fill: "surface-1",
+          border: "border-weak",
+          radius: 8,
+          pad: 12,
+          gap: 2,
+          grow: wide ? 1 : 0,
+          w: wide ? undefined : "full",
+        },
+        [
+          ui.text(cost ? t("usage.costByType") : t("usage.tokensByType"), {
+            size: 12,
+            weight: "semibold",
+            color: "text-strong",
+            pb: 4,
+          }),
+          ui.col({ gap: 0, w: "full" }, typeRows),
+        ],
+      ),
     );
 
     var chart = reportView.chart;
@@ -2223,6 +2512,7 @@ module.exports = plugin.defineWindow(function (ctx) {
                     segments.push(
                       ui.box({
                         key: "seg-" + d + "-" + seg,
+                        layout: opts.motion || undefined,
                         h: 6,
                         w: Math.max(0.5, (value / chartMax) * 100) + "%",
                         fill: USAGE_SERIES_TOKENS[chart.series[seg].color] || "accent",
@@ -2281,6 +2571,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       );
     }
     var breakdownRows = model.breakdownRows(report, mode, win.breakdown, providerId, snapshot);
+    var compact = width > 0 && width < 510;
     var rowNodes = [];
     for (var r = 0; r < breakdownRows.length; r++) {
       var entryRow = breakdownRows[r];
@@ -2304,29 +2595,30 @@ module.exports = plugin.defineWindow(function (ctx) {
           noWrap: true,
         }),
       );
-      rowChildren.push(
+      var values = compact ? [] : rowChildren;
+      values.push(
         ui.text(formatValue(entryRow.value), {
           size: 12,
           color: "text-base",
-          w: 86,
+          w: compact ? undefined : 86,
           textAlign: "end",
           noWrap: true,
         }),
       );
-      rowChildren.push(
+      values.push(
         ui.text(model.formatShare(entryRow.share), {
           size: 11,
           color: "text-weak",
-          w: 58,
+          w: compact ? undefined : 58,
           textAlign: "end",
           noWrap: true,
         }),
       );
-      rowChildren.push(
+      values.push(
         ui.text(cost ? model.formatTokens(entryRow.tokens) : model.formatUsd(entryRow.costUsd), {
           size: 11,
           color: "text-weak",
-          w: 86,
+          w: compact ? undefined : 86,
           textAlign: "end",
           noWrap: true,
         }),
@@ -2338,19 +2630,42 @@ module.exports = plugin.defineWindow(function (ctx) {
             : entryRow.cache
               ? entryRow.cache.text
               : "—";
-        rowChildren.push(
+        values.push(
           ui.text(cacheText, {
             size: 11,
             color: entryRow.cache && entryRow.cache.low ? "status-warning" : "text-weak",
-            w: 50,
+            w: compact ? undefined : 50,
             textAlign: "end",
             noWrap: true,
           }),
         );
       }
-      var rowProps = { gap: 6, align: "center", w: "full", py: 2 };
+      if (compact) {
+        rowChildren = [
+          ui.col({ gap: 3, w: "full" }, [
+            ui.row({ gap: 6, align: "center", w: "full" }, rowChildren),
+            ui.row(
+              {
+                gap: 6,
+                align: "center",
+                justify: "between",
+                w: "full",
+                pl: entryRow.color !== undefined ? 14 : 0,
+              },
+              values,
+            ),
+          ]),
+        ];
+      }
+      var rowProps = { gap: 6, align: "center", w: "full", py: compact ? 5 : 2 };
+      rowProps.key = "usage-" + win.breakdown + "-" + entryRow.key;
+      rowProps.layout = opts.motion || undefined;
       if (win.breakdown === "model") {
         rowProps.role = "button";
+        rowProps.focusable = true;
+        rowProps.radius = 5;
+        rowProps.help = t("dash.detail", { name: entryRow.name });
+        rowProps.hoverTransition = opts.motion ? 0.1 : "instant";
         rowProps.label = entryRow.name;
         rowProps.hover = "surface-hover";
         rowProps.press = "surface-press";
@@ -2363,132 +2678,178 @@ module.exports = plugin.defineWindow(function (ctx) {
         })(entryRow.key);
       }
       rowNodes.push(ui.row(rowProps, rowChildren));
+      if (win.breakdown === "model" && win.modelKey === entryRow.key) {
+        var modelInfo = model.modelDetail(report, mode, win.modelKey, providerId, snapshot);
+        if (modelInfo) rowNodes.push(renderModelDetail(view, modelInfo, mode));
+      }
     }
     if (rowNodes.length === 0) {
       rowNodes.push(ui.text(t("usage.empty"), { size: 12, color: "text-weak", py: 4 }));
     }
     nodes.push(
-      ui.col({ fill: "surface-1", border: "border-weak", radius: 8, pad: 12, gap: 4, w: "full" }, [
-        ui.row({ gap: 8, align: "center", wrap: true, w: "full" }, [
-          ui.text(t("usage.breakdown"), {
-            size: 12,
-            weight: "semibold",
-            color: "text-strong",
-            grow: 1,
-          }),
-          ui.row({ gap: 4, align: "center" }, breakdownButtons),
-        ]),
-        ui.col({ gap: 0, w: "full" }, rowNodes),
-      ]),
+      ui.col(
+        {
+          key: "usage-breakdown",
+          layout: opts.motion || undefined,
+          fill: "surface-1",
+          border: "border-weak",
+          radius: 8,
+          pad: 12,
+          gap: 4,
+          w: "full",
+        },
+        [
+          ui.row({ gap: 8, align: "center", wrap: true, w: "full" }, [
+            ui.text(t("usage.breakdown"), {
+              size: 12,
+              weight: "semibold",
+              color: "text-strong",
+              grow: 1,
+            }),
+            ui.frame(
+              { direction: "row", focusGroup: true, gap: 4, align: "center" },
+              breakdownButtons,
+            ),
+          ]),
+          ui.col({ gap: 0, w: "full" }, rowNodes),
+        ],
+      ),
     );
-    if (win.breakdown === "model" && win.modelKey) {
-      var modelInfo = model.modelDetail(report, mode, win.modelKey, providerId, snapshot);
-      if (modelInfo) nodes.push(renderModelDetail(view, modelInfo, mode));
-    }
+    nodes.push(insights.analytics(opts));
+    nodes.push(bentoGroup("usage-metrics", wide, metrics));
     return ui.col({ pad: 14, gap: 10, w: "full" }, nodes);
   }
 
-  function usageWindowBody(view) {
-    var scope = win.scope || { directory: undefined, sessionID: undefined };
-    var entry = entryFor(scope.directory, scope.sessionID);
+  function usageWindowBody(view, width, entry, report) {
     ensureLoaded(entry);
     var snapshot = entry.snapshot;
-    var report = win.answered ? win.answered.report : undefined;
     var providerInfo = usageProviderOptions(win.view, report, snapshot, win.providerId);
-    var providerId = providerInfo.picked;
+    var overview = win.view === "overview";
+    var selection = state;
+    var opts = {
+      view: view,
+      mode: win.view,
+      motion: motion(view),
+      t: t,
+      width: width,
+      report: report,
+      snapshot: snapshot,
+      providerId: overview ? undefined : providerInfo.picked,
+      nowMs: Date.now(),
+      state: selection,
+      prefs: prefs,
+      bump: bump,
+      go: pickView,
+      refresh: function (id) {
+        return refreshProvider(entry, selection, id);
+      },
+    };
     var body = [];
     var failure = failureTextFor(entry);
-    if (failure && win.view === "limits" && !snapshot) {
-      return failureBlock(
-        view,
-        t("window.error", { message: failure }),
-        function () {
-          retryEntry(entry);
-        },
-        false,
-      );
-    }
-    if (failure && win.view === "limits" && snapshot) {
+    if (failure && (win.view === "limits" || overview)) {
       body.push(
-        ui.text(t("window.error", { message: failure }), {
-          size: 11,
-          color: "status-danger",
-          px: 14,
-          pt: 8,
-        }),
+        failureBlock(
+          view,
+          t("window.error", { message: failure }),
+          function () {
+            retryEntry(entry);
+          },
+          !!snapshot,
+        ),
       );
     }
     if (win.view === "limits") {
-      if (!snapshot) {
-        body.push(loadingBlock(t("window.loading")));
-      } else {
-        body.push(limitsNode(view, snapshot, win.providerId));
-      }
+      if (snapshot) body.push(health.limits(opts));
+      else if (!failure) body.push(loadingBlock(view, t("window.loading")));
     } else {
       var query = usageQuestion();
       if (!query) {
         var problem = win.scopeMode !== "all" ? t("scope.needsSession") : t("range.badDates");
         body.push(ui.col({ pad: 16 }, [ui.text(problem, { size: 12, color: "text-weak" })]));
-      } else if (win.error && !win.answered) {
-        body.push(
-          ui.col({ pad: 16, gap: 8 }, [
-            ui.text(t("usage.error", { message: win.error }), {
-              size: 12,
-              color: "status-danger",
-            }),
-          ]),
-        );
-      } else if (!win.answered && win.loading) {
-        body.push(loadingBlock(t("usage.loading")));
-      } else if (report) {
-        if (win.loading) {
-          body.push(ui.row({ px: 14, pt: 8 }, [ui.shimmer(t("usage.loading"), { size: 11 })]));
-        }
+      } else {
         if (win.error) {
           body.push(
-            ui.text(t("usage.error", { message: win.error }), {
-              size: 11,
-              color: "status-danger",
-              px: 14,
-            }),
+            failureBlock(
+              view,
+              t("usage.error", { message: t("dash.failed") }),
+              requestUsage,
+              !!report,
+            ),
           );
         }
-        body.push(
-          usageReportNode(
-            view,
-            report,
-            win.view === "tokens" ? "tokens" : "cost",
-            providerId,
-            win.answered,
-            snapshot,
-          ),
-        );
-      } else if (win.error) {
-        body.push(
-          ui.col({ pad: 16 }, [
-            ui.text(t("usage.error", { message: win.error }), {
-              size: 12,
-              color: "status-danger",
-            }),
-          ]),
-        );
-      } else {
-        body.push(loadingBlock(t("usage.loading")));
+        if (report) {
+          if (win.view === "agents") body.push(insights.agents(opts));
+          else if (!overview) body.push(usageReportNode(opts, win.answered));
+        } else if (win.loading && !overview) {
+          body.push(loadingBlock(view, t("usage.loading")));
+        } else if (!win.error && !win.loading) {
+          body.push(ui.text(t("usage.empty"), { size: 12, color: "text-weak", pad: 14 }));
+        }
+      }
+      if (overview) {
+        if (snapshot) opts.risk = health.summary(opts);
+        else if (!failure) opts.risk = loadingBlock(view, t("window.loading"));
+        body.push(insights.overview(opts));
+        if (!report && win.loading && (snapshot || failure))
+          body.push(loadingBlock(view, t("usage.loading")));
       }
     }
-    return ui.col({ gap: 0, w: "full" }, body);
+    var revealOffset = reveal.active ? Math.round((1 - reveal.progress) * 12) : 0;
+    return ui.col(
+      {
+        key: "usage-body-" + win.view,
+        enter: opts.motion ? "fade slide-up spring:0.18" : undefined,
+        gap: 0,
+        w: "full",
+        opacity: reveal.active ? Math.max(0.08, reveal.progress) : undefined,
+        offset: reveal.active ? { x: 0, y: revealOffset } : undefined,
+      },
+      body,
+    );
   }
 
-  function usageWindowNode(view) {
+  function usageWindowNode(view, props) {
     var scope = win.scope || { directory: undefined, sessionID: undefined };
     var entry = entryFor(scope.directory, scope.sessionID);
-    var snapshot = entry.snapshot;
     var report = win.answered ? win.answered.report : undefined;
-    return ui.col({ w: "full", h: "full", fill: "bg-base", scrollY: true }, [
-      renderHeader(view, snapshot, report),
-      ui.divider(),
-      usageWindowBody(view),
-    ]);
+    var width = (props && props.width) || 620;
+    var shortWindow = !!(
+      props &&
+      props.height > 0 &&
+      (props.height < 540 || win.datePick || win.filterMenu)
+    );
+    var body = usageWindowBody(view, width, entry, report);
+    var dismiss =
+      win.filterMenu ||
+      win.datePick ||
+      ((win.view === "cost" || win.view === "tokens") && win.modelKey);
+    return ui.frame(
+      {
+        key: "usage-window",
+        w: "full",
+        h: "full",
+        fill: "bg-base",
+        scrollY: shortWindow,
+        keys: dismiss ? ["Escape"] : undefined,
+        onKey: function () {
+          if (win.filterMenu || win.datePick) {
+            win.filterMenu = undefined;
+            win.datePick = undefined;
+            win.dateError = undefined;
+          } else win.modelKey = undefined;
+          bump();
+        },
+      },
+      [
+        renderHeader(view, entry, report, width),
+        ui.divider(),
+        shortWindow
+          ? body
+          : ui.col({ key: "usage-scroll", w: "full", grow: 1, shrink: true, scrollY: true }, [
+              body,
+            ]),
+      ],
+    );
   }
 
   // --- contributions -------------------------------------------------------------------------
@@ -2497,7 +2858,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     id: "quota",
     title: t("command.quota"),
     description: t("command.quota.description"),
-    keywords: "usage limits tokens cost",
+    keywords: "usage limits tokens cost agents overview",
     featured: true,
     run: function () {
       openUsage();
@@ -2562,7 +2923,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     },
     run: function (props) {
       var scope = scopeFromProps(props);
-      if (scope.local && scope.sessionID) openUsageFor(scope, { scoped: true });
+      if (scope.local && scope.sessionID) openUsageFor(scope, { scoped: true, view: "limits" });
     },
   });
 
@@ -2631,6 +2992,7 @@ module.exports = plugin.defineWindow(function (ctx) {
     minWidth: 380,
     minHeight: 360,
     render: function (view, props) {
+      reveal.lastView = view;
       var version =
         changed.Version() +
         "|" +
@@ -2678,14 +3040,16 @@ module.exports = plugin.defineWindow(function (ctx) {
         "|" +
         (props ? props.width : 0) +
         "|" +
-        (props ? props.height : 0);
-      return view.Memo("quota-usage-window", version, function () {
-        return usageWindowNode(view);
+        (props ? props.height : 0) +
+        "|" +
+        (reveal.active ? reveal.progress.toFixed(3) : "1");
+      return view.Memo("quota-usage-window", version + "|" + motion(view), function () {
+        return usageWindowNode(view, props);
       });
     },
     onClose: function () {
       win.open = false;
-      win.askedSeq += 1;
+      invalidateScope();
       bump();
     },
   });
@@ -2698,7 +3062,12 @@ module.exports = plugin.defineWindow(function (ctx) {
     var scope = routedScope();
     var entry = entryFor(scope.directory, scope.sessionID);
     ensureLoaded(entry);
-    if (win.open && win.followRouted) {
+    if (
+      win.open &&
+      win.followRouted &&
+      (win.scope.directory !== scope.directory || win.scope.sessionID !== scope.sessionID)
+    ) {
+      invalidateScope();
       win.scope = { directory: scope.directory, sessionID: scope.sessionID };
       if (win.view !== "limits") requestUsage();
     }
@@ -2715,7 +3084,7 @@ module.exports = plugin.defineWindow(function (ctx) {
       var open = Windows.IsOpen(USAGE_WINDOW_ID);
       if (open !== win.open) {
         win.open = open;
-        if (!open) win.askedSeq += 1;
+        if (!open) invalidateScope();
         bump();
       }
     }

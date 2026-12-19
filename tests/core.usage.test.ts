@@ -19,6 +19,7 @@ import {
   type SessionDatabaseSession,
   writeSessionDatabase,
 } from "./helpers/session-database.js";
+import { setMessageAgents } from "./helpers/usage-history.js";
 
 const M = 1_000_000;
 
@@ -113,6 +114,55 @@ function writeHistory(
 function sum(rows: UsageRow[], field: "costShare" | "tokenShare" | "tokens"): number {
   return rows.reduce((total, row) => total + row[field], 0);
 }
+
+it("groups recorded agents by model and session role within the selected scope", async () => {
+  writeHistory(
+    [
+      message({ id: "a", created: at(0, 8), tokens: { input: M, cacheRead: M, cacheWrite: M } }),
+      message({ id: "b", created: at(0, 9), completed: undefined, tokens: { reasoning: M } }),
+      message({ id: "c", sessionID: "ses_child", created: at(0, 10), tokens: { output: M } }),
+      message({ id: "d", modelID: "missing", created: at(0, 11), tokens: { output: 7 } }),
+      message({ type: "compaction", created: at(0, 11, 1), tokens: { output: 5 } }),
+    ],
+    [
+      { id: "ses_child", parentID: "ses_main", created: at(0, 9) },
+      { id: "ses_main", title: "not an agent", created: at(0, 7) },
+    ],
+  );
+  setMessageAgents(databasePath(), { a: "build", b: "build", c: "build", d: "build" });
+  const query = { range: "session", sessionID: "ses_main" } as const;
+  const { agents } = await usageReport(query, NOW);
+  expect(agents).toHaveLength(4);
+  expect(agents).toEqual(
+    expect.arrayContaining([
+      {
+        agent: "build",
+        role: "parent",
+        providerID: "anthropic",
+        modelID: "claude-test",
+        requests: 1,
+        tokens: { processed: 4 * M, cachedInput: M, uncachedInput: 2 * M, output: M },
+        costUsd: expect.closeTo(14.7),
+        unpricedTokens: 0,
+      },
+      expect.objectContaining({ agent: "build", role: "child", costUsd: 10, requests: 1 }),
+      expect.objectContaining({
+        agent: "build",
+        modelID: "missing",
+        costUsd: 0,
+        unpricedTokens: 7,
+      }),
+      expect.objectContaining({
+        agent: "Unknown",
+        role: "parent",
+        requests: 1,
+        tokens: expect.objectContaining({ processed: 5 }),
+      }),
+    ]),
+  );
+  const parent = await usageReport({ ...query, subagents: false }, NOW);
+  expect(parent.agents).toEqual(agents?.filter((row) => row.role === "parent"));
+});
 
 describe("usage report ranges", () => {
   // Output tokens tell the messages apart: each one has its own power of two.
@@ -591,6 +641,8 @@ describe("usage report sessions", () => {
         const report = await usageReport(item.query, NOW);
 
         expect(report.totals.tokens.processed).toBe(item.tokens);
+        expect(report.agents?.reduce((n, row) => n + row.tokens.processed, 0)).toBe(item.tokens);
+        expect(report.agents?.reduce((n, row) => n + row.requests, 0)).toBe(item.requests);
         expect(report.totals.requests).toBe(item.requests);
         expect(report.totals.sessions).toBe(item.sessions);
         expect(report.totals.costUsd).toBeCloseTo((item.tokens * 10) / M, 10);

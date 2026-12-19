@@ -11,6 +11,8 @@ const manifestText = text("gui-experimental/plugin.toml");
 const en = json<Record<string, string>>("gui-experimental/locales/en.json");
 const initSource = text("gui-experimental/init.js");
 const settingsSource = text("gui-experimental/gui-settings.js");
+const insightsSource = text("gui-experimental/gui-insights.js");
+const healthSource = text("gui-experimental/gui-health.js");
 const modelSource = text("gui-experimental/gui-model.js");
 
 function tomlValue(key: string): string | undefined {
@@ -182,10 +184,11 @@ describe("PsychoScript Desktop GUI package", () => {
 
   it("has a catalog entry for every literal t() key and every local require", () => {
     const keys = new Set<string>();
-    for (const match of initSource.matchAll(/\bt\("([^"]+)"\s*[,)]/gu)) keys.add(match[1]);
+    const sources = [initSource, insightsSource, healthSource].join("\n");
+    for (const match of sources.matchAll(/\bt\("([^"]+)"\s*[,)]/gu)) keys.add(match[1]);
     const missing = [...keys].filter((key) => !(key in en) && !(`${key}.one` in en));
     expect(missing).toEqual([]);
-    for (const match of initSource.matchAll(/require\("(\.[^"]+)"\)/gu)) {
+    for (const match of sources.matchAll(/require\("(\.[^"]+)"\)/gu)) {
       const file = match[1].replace(/^\.\//u, "");
       expect(text(`gui-experimental/${file}.js`).length).toBeGreaterThan(0);
     }
@@ -421,9 +424,10 @@ describe("gui-model", () => {
 });
 
 describe("PsychoScript window half", () => {
-  function harness() {
+  function harness(report = makeReport()) {
     const calls: Array<{ method: string; input: unknown; options: unknown }> = [];
     const toasts: Array<Record<string, unknown>> = [];
+    const clipboard: string[] = [];
     const deferred: Array<() => void> = [];
     const spawned: Array<Promise<unknown>> = [];
     const contributions: Array<Record<string, any>> = [];
@@ -478,13 +482,18 @@ describe("PsychoScript window half", () => {
         KeyPressed: keyPressed,
       };
     };
-    const node = (kind: string, props: Record<string, unknown> = {}, children: unknown[] = []) => ({
-      kind,
-      props,
-      children: children
-        .flat()
-        .filter((child) => child !== null && child !== undefined && child !== false),
-    });
+    const node = (kind: string, props: Record<string, unknown> = {}, children: unknown[] = []) => {
+      if (props.grow !== undefined && typeof props.grow !== "number") {
+        throw new TypeError(`${kind}.grow must be a number`);
+      }
+      return {
+        kind,
+        props,
+        children: children
+          .flat()
+          .filter((child) => child !== null && child !== undefined && child !== false),
+      };
+    };
     const ui = {
       box: (props: Record<string, unknown>, children: unknown[]) => node("box", props, children),
       row: (props: Record<string, unknown>, children: unknown[]) => node("row", props, children),
@@ -497,6 +506,7 @@ describe("PsychoScript window half", () => {
         node("text", { ...props, content: String(content) }),
       shimmer: (content: string | number, props: Record<string, unknown> = {}) =>
         node("shimmer", { ...props, content: String(content) }),
+      metric: (props: Record<string, unknown>) => node("metric", { ...props, content: props.text }),
       button: (props: Record<string, unknown>) => node("button", props),
       switch: (props: Record<string, unknown>) => node("switch", props),
       select: (props: Record<string, unknown>) => node("select", props),
@@ -598,6 +608,7 @@ describe("PsychoScript window half", () => {
       version: { kind: "number", integer: true, min: 6, max: 6, default: 6 },
     };
     const services: Record<string, any> = {
+      App: { ReducedMotion: () => false, ReducedMotionChanged: signal() },
       Server: {
         OnEvent: (prefix: string) => {
           let entry = events.get(prefix);
@@ -625,8 +636,7 @@ describe("PsychoScript window half", () => {
               json: { output: { snapshot: refreshSnapshot || currentSnapshot } },
             };
           }
-          if (method === "usage")
-            return { ok: true, status: 200, json: { output: { report: makeReport() } } };
+          if (method === "usage") return { ok: true, status: 200, json: { output: { report } } };
           if (method === "settings") {
             return {
               ok: true,
@@ -716,7 +726,11 @@ describe("PsychoScript window half", () => {
         },
       },
       Layout: { PanelState: () => "closed", OpenSettings: () => {} },
-      System: { CopyText: () => {}, OpenExternal: () => {}, Reveal: () => {} },
+      System: {
+        CopyText: (value: string) => clipboard.push(value),
+        OpenExternal: () => {},
+        Reveal: () => {},
+      },
       Dialog: { PromptAsync: async () => dialogPromptResult },
       Store: {
         Value: (name: string, initial: unknown) => {
@@ -803,10 +817,10 @@ describe("PsychoScript window half", () => {
       cancel: () => {},
       signal: { aborted: false },
     };
-    const settingsModule = (() => {
+    const loadGuiModule = (source: string, filename: string) => {
       const loaded = { exports: {} as Record<string, any> };
       runInNewContext(
-        settingsSource,
+        source,
         {
           module: loaded,
           exports: loaded.exports,
@@ -815,13 +829,16 @@ describe("PsychoScript window half", () => {
           require: (id: string) => {
             if (id === "@opencode/ui") return ui;
             if (id === "./gui-model") return model;
-            throw new Error(`unexpected settings require ${id}`);
+            throw new Error(`unexpected ${filename} require ${id}`);
           },
         },
-        { filename: "gui-settings.js" },
+        { filename },
       );
       return loaded.exports as Record<string, any>;
-    })();
+    };
+    const settingsModule = loadGuiModule(settingsSource, "gui-settings.js");
+    const insightsModule = loadGuiModule(insightsSource, "gui-insights.js");
+    const healthModule = loadGuiModule(healthSource, "gui-health.js");
     const module = { exports: {} as Record<string, any> };
     runInNewContext(
       initSource,
@@ -830,10 +847,15 @@ describe("PsychoScript window half", () => {
         exports: module.exports,
         require: (id: string) => {
           if (id === "@opencode/plugin")
-            return { defineWindow: (setup: (context: any) => void) => ({ setup }) };
+            return {
+              contract: "1.15",
+              defineWindow: (setup: (context: any) => void) => ({ setup }),
+            };
           if (id === "@opencode/ui") return ui;
           if (id === "./gui-model") return model;
           if (id === "./gui-settings") return settingsModule;
+          if (id === "./gui-insights") return insightsModule;
+          if (id === "./gui-health") return healthModule;
           throw new Error(`unexpected require ${id}`);
         },
         task,
@@ -868,7 +890,7 @@ describe("PsychoScript window half", () => {
         props?: Record<string, unknown>;
         children?: unknown[];
       };
-      if (current.kind === "text" || current.kind === "shimmer")
+      if (current.kind === "text" || current.kind === "shimmer" || current.kind === "metric")
         out.push(String(current.props?.content));
       for (const child of current.children ?? []) collectText(child, out);
       return out;
@@ -887,6 +909,7 @@ describe("PsychoScript window half", () => {
     const find = (type: string) => contributions.find((entry) => entry.type === type);
     return {
       calls,
+      clipboard,
       toasts,
       contributions,
       view,
@@ -910,6 +933,297 @@ describe("PsychoScript window half", () => {
       },
     };
   }
+
+  async function dashboard(
+    tab: "overview" | "limits" | "cost" | "tokens" | "agents",
+    report = makeReport(),
+    snapshot = makeSnapshot(),
+  ) {
+    const fixture = harness(report);
+    fixture.setSnapshot(snapshot);
+    fixture.find("panel")?.render(fixture.view, {
+      sessionId: "s1",
+      directory: "/tmp/project",
+      active: true,
+      width: 320,
+      height: 600,
+    });
+    await fixture.settle();
+    fixture.find("command")?.run();
+    await fixture.settle();
+    const render = (width = 620) =>
+      fixture.find("window")?.render(fixture.view, {
+        id: "usage",
+        title: "OpenCode Quota",
+        focused: true,
+        width,
+        height: 720,
+      });
+    const keyed = (root: unknown, key: string) => {
+      const node = fixture.findNodes(root, (candidate) => candidate.props.key === key)[0];
+      expect(node, key).toBeDefined();
+      return node;
+    };
+    if (tab !== "overview") {
+      keyed(render(), `usage-view-${tab}`).props.onPress({});
+      await fixture.settle();
+    }
+    return { ...fixture, render, keyed };
+  }
+
+  it("keeps overview navigation and motion preferences independent of usage requests", async () => {
+    const { render, view, keyed, calls, findNodes, settle } = await dashboard("overview");
+    const initial = render();
+    for (const tab of ["overview", "limits", "cost", "tokens", "agents", "settings"]) {
+      keyed(initial, `usage-view-${tab}`);
+    }
+    const before = calls.length;
+    view.reducedMotion = true;
+    const narrow = render(380);
+    expect(
+      findNodes(
+        narrow,
+        (n) =>
+          n.props.layout ||
+          n.props.loop ||
+          n.props.animate ||
+          (n.props.enter && n.props.enter !== "none") ||
+          n.kind === "shimmer",
+      ),
+    ).toEqual([]);
+    await settle();
+    expect(calls).toHaveLength(before);
+  });
+
+  it("reveals changed views smoothly unless reduced motion is enabled", async () => {
+    const { render, keyed, view, settle } = await dashboard("overview");
+    view.reducedMotion = false;
+    keyed(render(), "usage-view-limits").props.onPress({});
+    const animated = keyed(render(), "usage-body-limits").props;
+    expect(animated.opacity).toBeLessThan(1);
+    expect(animated.offset.y).toBeGreaterThan(0);
+    await settle();
+    view.reducedMotion = true;
+    keyed(render(), "usage-view-tokens").props.onPress({});
+    await settle();
+    const still = keyed(render(), "usage-body-tokens").props;
+    expect(still.opacity).toBeUndefined();
+    expect(still.offset).toBeUndefined();
+    expect(still.enter).toBeUndefined();
+    expect(still.layout).toBeUndefined();
+  });
+
+  it("only copies visible usage aggregates after an explicit action", async () => {
+    const report = makeReport();
+    report.sessionID = "private-session";
+    const snapshot = makeSnapshot();
+    snapshot.providers[0].rows[0].account = "private-account";
+    snapshot.providers[1].error.detail = "private-detail";
+    const { render, keyed, clipboard, settle } = await dashboard("cost", report, snapshot);
+    expect(clipboard).toEqual([]);
+    keyed(render(), "usage-copy").props.onPress({});
+    await settle();
+    expect(clipboard).toHaveLength(1);
+    expect(clipboard[0]).toContain("$1.50");
+    expect(clipboard[0]).not.toMatch(/private-|\/tmp\/project/);
+  });
+
+  it("keeps agent and model rankings scoped to the selected provider", async () => {
+    const report = makeReport();
+    report.agents = [
+      {
+        agent: "designer",
+        role: "child",
+        providerID: "anthropic",
+        modelID: "claude",
+        tokens: report.totals.tokens,
+        requests: 10,
+        costUsd: 1.5,
+        unpricedTokens: 0,
+      },
+      {
+        agent: "fixer",
+        role: "parent",
+        providerID: "openai",
+        modelID: "gpt-5",
+        tokens: report.totals.tokens,
+        requests: 1,
+        costUsd: 0.2,
+        unpricedTokens: 0,
+      },
+    ];
+    report.providers.push({ ...report.providers[0], providerID: "openai", costUsd: 0.2 });
+    report.models.push({
+      ...report.models[0],
+      providerID: "openai",
+      modelID: "gpt-5",
+      costUsd: 0.2,
+    });
+    const { render, keyed, settle, findNodes } = await dashboard("agents", report);
+    const press = async (key: string) => {
+      keyed(render(), key).props.onPress({});
+      await settle();
+    };
+    keyed(render(), "insights-rank-agent-designer");
+    keyed(render(), "insights-rank-agent-fixer");
+    await press("usage-provider-trigger");
+    await press("filter-provider-anthropic");
+    keyed(render(), "insights-rank-agent-designer");
+    expect(findNodes(render(), (n) => n.props.key === "insights-rank-agent-fixer")).toHaveLength(0);
+    await press("insights-model");
+    keyed(render(), "insights-rank-model-anthropic/claude");
+    expect(
+      findNodes(render(), (n) => n.props.key === "insights-rank-model-openai/gpt-5"),
+    ).toHaveLength(0);
+  });
+
+  it("forecasts only from current observations and respects retry backoff", async () => {
+    const snap = makeSnapshot();
+    const [provider, limited] = snap.providers;
+    provider.okAtMs = Date.now() - 1000;
+    limited.error = { code: "rate_limited", retryAtMs: Date.now() + 60000 };
+    const { render, keyed, collectText, calls, settle } = await dashboard(
+      "limits",
+      undefined,
+      snap,
+    );
+    const root = render();
+    expect(collectText(root)).toContain(en["health.onTrack"]);
+    expect(collectText(root).some((s) => s.startsWith(en["health.atRisk"]))).toBe(true);
+    const disabled = keyed(root, "health-refresh-limits-card-openai");
+    expect(disabled.props.disabled).toBe(true);
+    disabled.props.onPress({});
+    keyed(root, "health-refresh-limits-card-anthropic").props.onPress({});
+    await settle();
+    const refreshes = calls.filter((c) => c.method === "refresh");
+    expect(refreshes).toHaveLength(1);
+    expect(refreshes[0].input).toMatchObject({ reason: "manual", providerIds: ["anthropic"] });
+    provider.okAtMs = Date.now() - 60 * 60 * 1000;
+    const stale = await dashboard("limits", undefined, snap);
+    expect(stale.collectText(stale.render())).toContain(en["health.insufficient"]);
+  });
+
+  it("pins, sorts, folds and compacts without refreshing data", async () => {
+    const { render, keyed, findNodes, calls, settle } = await dashboard("limits");
+    const before = calls.length;
+    for (const key of [
+      "health-sort-reset",
+      "health-pin-limits-card-openai",
+      "health-density",
+      "health-fold-limits-card-anthropic",
+    ]) {
+      keyed(render(), key).props.onPress({});
+    }
+    await settle();
+    const root = render();
+    const cards = findNodes(root, (n) => String(n.props.key).startsWith("limits-card-"));
+    expect(cards[0].props.key).toBe("limits-card-openai");
+    expect(
+      findNodes(keyed(root, "limits-card-anthropic"), (n) => n.props.key === "limits-periods"),
+    ).toHaveLength(0);
+    expect(keyed(root, "health-density").props.text).toBe(en["health.detailed"]);
+    expect(calls).toHaveLength(before);
+  });
+
+  it("compares local days only when the report covers yesterday", async () => {
+    const report = makeReport();
+    const now = new Date();
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    const local = (d: Date) =>
+      [
+        d.getFullYear(),
+        String(d.getMonth() + 1).padStart(2, "0"),
+        String(d.getDate()).padStart(2, "0"),
+      ].join("-");
+    report.days = [
+      { ...report.days[0], date: local(yesterday), tokens: 500 },
+      { ...report.days[0], date: local(now), tokens: 1000 },
+    ];
+    report.sinceMs = yesterday.getTime();
+    const full = await dashboard("overview", report);
+    expect(full.collectText(full.render()).join(" ")).toContain("vs yesterday");
+    report.range = "24h";
+    const partial = await dashboard("overview", report);
+    expect(partial.collectText(partial.render()).join(" ")).not.toContain("vs yesterday");
+  });
+
+  it.each(["cost", "tokens"] as const)(
+    "reflows %s without requesting data on resize",
+    async (tab) => {
+      const { render, keyed, collectText, calls, settle } = await dashboard(tab);
+      const wide = render();
+      const summary = keyed(wide, "usage-summary");
+      expect(summary.kind).toBe("row");
+      expect(collectText(keyed(summary, "usage-total"))).toContain(
+        tab === "cost" ? "$1.50" : model.formatTokens(1000),
+      );
+      keyed(keyed(summary, "usage-providers"), "usage-provider-anthropic");
+      const metrics = keyed(wide, "usage-metrics");
+      expect(metrics.kind).toBe("row");
+      keyed(metrics, "usage-totals");
+      keyed(metrics, "usage-types");
+      const before = calls.length;
+      const narrow = render(380);
+      expect(keyed(narrow, "usage-summary").kind).toBe("col");
+      expect(keyed(narrow, "usage-metrics").kind).toBe("col");
+      await settle();
+      expect(calls).toHaveLength(before);
+    },
+  );
+
+  it("keeps the missing-price warning with the estimate and stacks long provider lists", async () => {
+    const report = makeReport();
+    const ids = ["anthropic", "openai", "google", "demo"];
+    for (const field of ["providers", "models"]) {
+      report[field] = ids.map((providerID) => ({
+        ...report[field][0],
+        providerID,
+        unpricedTokens: 100,
+      }));
+    }
+    const { render, keyed, collectText } = await dashboard("cost", report);
+    const summary = keyed(render(), "usage-summary");
+    expect(summary.kind).toBe("col");
+    const providers = keyed(summary, "usage-providers");
+    for (const id of ids) keyed(providers, `usage-provider-${id}`);
+    expect(collectText(keyed(keyed(summary, "usage-total"), "usage-unpriced")).join(" ")).toContain(
+      "10.0%",
+    );
+  });
+
+  it("shows the empty range instead of a provider split", async () => {
+    const report = { ...makeReport(), providers: [], models: [], days: [], totals: {} };
+    const { render, collectText, findNodes } = await dashboard("cost", report);
+    const root = render();
+    expect(collectText(root)).toContain(en["usage.empty"]);
+    expect(
+      findNodes(root, (node) => node.props.key === "usage-summary" && node.kind === "row"),
+    ).toHaveLength(0);
+  });
+
+  it.each(["left", "used"])("prioritizes lowest remaining quota in %s mode", async (mode) => {
+    const snapshot = makeSnapshot();
+    snapshot.settings.values["words.percent"] = mode;
+    const { render, keyed, collectText, calls, settle } = await dashboard(
+      "limits",
+      undefined,
+      snapshot,
+    );
+    const wide = render();
+    const periods = keyed(keyed(wide, "limits-card-anthropic"), "limits-periods");
+    expect(periods.kind).toBe("row");
+    expect(collectText(keyed(periods, "limits-primary-anthropic.weekly"))).toContain(
+      mode === "used" ? "80% used" : "20% left",
+    );
+    keyed(periods, "limits-secondary-anthropic.five_hour");
+    expect(keyed(keyed(wide, "limits-card-openai"), "limits-periods").kind).toBe("col");
+    const session = keyed(wide, "limits-session");
+    for (const key of ["input", "cached", "output"]) keyed(session, `limits-session-${key}`);
+    const before = calls.length;
+    expect(keyed(keyed(render(380), "limits-card-anthropic"), "limits-periods").kind).toBe("col");
+    await settle();
+    expect(calls).toHaveLength(before);
+  });
 
   it("registers all Desktop contributions and renders them with a live snapshot", async () => {
     const fixture = harness();
@@ -955,7 +1269,7 @@ describe("PsychoScript window half", () => {
     });
   });
 
-  it("opens the usage window on Limits and fetches Cost, and saves settings", async () => {
+  it("opens Overview, navigates to Limits and Cost, and saves settings", async () => {
     const fixture = harness();
     const panel = fixture.find("panel");
     panel?.render(fixture.view, {
@@ -969,13 +1283,19 @@ describe("PsychoScript window half", () => {
     fixture.find("command")?.run();
     await fixture.settle();
     const windowSpec = fixture.find("window");
-    let windowNode = windowSpec?.render(fixture.view, {
-      id: "usage",
-      title: "OpenCode Quota",
-      focused: true,
-      width: 620,
-      height: 720,
-    });
+    const renderWindow = () =>
+      windowSpec?.render(fixture.view, {
+        id: "usage",
+        title: "OpenCode Quota",
+        focused: true,
+        width: 620,
+        height: 720,
+      });
+    const overview = renderWindow();
+    const limits = fixture.findNodes(overview, (n) => n.props.key === "usage-view-limits")[0];
+    limits.props.onPress({});
+    await fixture.settle();
+    let windowNode = renderWindow();
     expect(fixture.collectText(windowNode)).toEqual(
       expect.arrayContaining(["OpenCode Quota", "Claude", "65% left"]),
     );
@@ -1042,6 +1362,22 @@ describe("PsychoScript window half", () => {
       return settingsPage?.render(fixture.view, props);
     };
     let settingsNode = await renderSettings();
+    const pressKey = async (key: string) => {
+      const button = fixture
+        .findNodes(settingsNode, (node) => node.kind === "button" && node.props.key === key)
+        .at(0);
+      expect(button).toBeTruthy();
+      button?.props.onPress?.({});
+      settingsNode = await renderSettings();
+    };
+    const selectSection = async (id: string) => {
+      await pressKey("settings-section-toggle");
+      await pressKey(`nav-${id}`);
+    };
+    expect(
+      fixture.findNodes(settingsNode, (node) => node.props.key === "nav-providers"),
+    ).toHaveLength(0);
+    await pressKey("settings-section-toggle");
     const nav = fixture
       .findNodes(settingsNode, (node) => node.kind === "button")
       .map((node) => node.props.text);
@@ -1065,22 +1401,6 @@ describe("PsychoScript window half", () => {
       ),
     ).toBe(true);
 
-    const pressText = async (text: string) => {
-      const button = fixture
-        .findNodes(settingsNode, (node) => node.kind === "button" && node.props.text === text)
-        .at(0);
-      expect(button).toBeTruthy();
-      button?.props.onPress?.({});
-      settingsNode = await renderSettings();
-    };
-    const pressKey = async (key: string) => {
-      const button = fixture
-        .findNodes(settingsNode, (node) => node.kind === "button" && node.props.key === key)
-        .at(0);
-      expect(button).toBeTruthy();
-      button?.props.onPress?.({});
-      settingsNode = await renderSettings();
-    };
     const actionButton = (text: string) => {
       const actions = settingsPage?.renderActions?.(fixture.view);
       return fixture
@@ -1088,7 +1408,7 @@ describe("PsychoScript window half", () => {
         .at(0);
     };
 
-    await pressText("Providers");
+    await pressKey("nav-providers");
     expect(
       fixture
         .findNodes(settingsNode, (node) => node.kind === "settingsRow")
@@ -1122,7 +1442,7 @@ describe("PsychoScript window half", () => {
       patch: { providers: { off: ["anthropic"] } },
     });
 
-    await pressText("Side panel");
+    await selectSection("sidebar");
     const treeText = fixture.collectText(settingsNode);
     expect(treeText).toEqual(expect.arrayContaining(["Claude", "OpenAI", "Weekly", "Credits"]));
     const hideRow = fixture
@@ -1148,7 +1468,7 @@ describe("PsychoScript window half", () => {
       },
     });
 
-    await pressText("Checking and prices");
+    await selectSection("checking");
     const prices = fixture
       .findNodes(
         settingsNode,
@@ -1160,7 +1480,7 @@ describe("PsychoScript window half", () => {
     expect(fixture.calls.some((call) => call.method === "downloadPrices")).toBe(true);
     expect(fixture.toasts.some((toast) => toast.title === "Download latest prices")).toBe(true);
 
-    await pressText("Plugin");
+    await selectSection("plugin");
     const pluginText = fixture.collectText(settingsNode);
     expect(pluginText).toContain("/quota_status report");
     expect(
@@ -1183,7 +1503,7 @@ describe("PsychoScript window half", () => {
     expect(fixture.calls.some((call) => call.method === "noticeList")).toBe(true);
   });
 
-  it("opens the usage filters, updates scope/range and edits between dates by prompt", async () => {
+  it("opens the usage filters, updates scope/range and edits dates in the calendar", async () => {
     const fixture = harness();
     const panel = fixture.find("panel");
     panel?.render(fixture.view, {
@@ -1215,6 +1535,12 @@ describe("PsychoScript window half", () => {
       await fixture.settle();
       node = renderWindow();
     };
+    const keysMatching = (pattern: RegExp) =>
+      fixture
+        .findNodes(node, (candidate) => pattern.test(candidate.props.key))
+        .map((candidate) => candidate.props.key);
+    await press("usage-view-limits");
+    expect(keysMatching(/^usage-.*-trigger$/)).toEqual(["usage-provider-trigger"]);
     await press("usage-view-cost");
     expect(fixture.calls.filter((call) => call.method === "usage").at(-1)?.input).toEqual({
       range: "7d",
@@ -1226,7 +1552,10 @@ describe("PsychoScript window half", () => {
         .findNodes(node, (candidate) => candidate.kind === "button")
         .map((candidate) => candidate.props.key),
     ).toEqual(expect.arrayContaining(["filter-scope-session", "filter-scope-tree"]));
-    await press("filter-scope-session");
+    expect(fixture.collectText(node)).toContain("$1.50");
+    const switching = press("filter-scope-session");
+    expect(fixture.collectText(renderWindow())).not.toContain("$1.50");
+    await switching;
     expect(fixture.calls.filter((call) => call.method === "usage").at(-1)?.input).toEqual({
       range: "session",
       sessionID: "s1",
@@ -1266,10 +1595,28 @@ describe("PsychoScript window half", () => {
     const now = new Date();
     const prevMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const prevMonthText = monthOf(prevMonth);
+    const monthLabel = () =>
+      fixture.findNodes(node, (candidate) => candidate.props.key === "date-month").at(0)?.props
+        .content;
+    const beforePicker = fixture.calls.filter((call) => call.method === "usage").length;
     await press("usage-from");
-    expect(fixture.collectText(node)).toContain(monthOf(now));
+    expect(fixture.calls.filter((call) => call.method === "usage")).toHaveLength(beforePicker);
+    expect(keysMatching(/^date-weekday-/)).toEqual(
+      Array.from({ length: 7 }, (_, i) => `date-weekday-${i}`),
+    );
+    const displayMonth = (date: Date) =>
+      date.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+    const currentLabel = displayMonth(now);
+    expect(monthLabel()).toBe(currentLabel);
     await press("date-prev");
-    expect(fixture.collectText(node)).toContain(prevMonthText);
+    expect(fixture.calls.filter((call) => call.method === "usage")).toHaveLength(beforePicker);
+    expect(monthLabel()).toBe(displayMonth(prevMonth));
+    expect(keysMatching(/^date-day-\d+$/)).toEqual(
+      Array.from(
+        { length: new Date(now.getFullYear(), now.getMonth(), 0).getDate() },
+        (_, i) => `date-day-${i + 1}`,
+      ),
+    );
     await press("date-day-15");
     const editedInput = fixture.calls.filter((call) => call.method === "usage").at(-1)
       ?.input as any;
@@ -1286,8 +1633,8 @@ describe("PsychoScript window half", () => {
     expect(fixture.calls.filter((call) => call.method === "usage")).toHaveLength(beforeInvalid);
     await press("usage-to");
     const currentMonthText = monthOf(now);
-    const currentPickerMonth = fixture.collectText(node).includes(currentMonthText);
-    if (!currentPickerMonth) await press("date-next");
+    if (monthLabel() !== currentLabel) await press("date-next");
+    expect(monthLabel()).toBe(currentLabel);
     await press("date-day-20");
     expect((fixture.calls.filter((call) => call.method === "usage").at(-1)?.input as any)?.to).toBe(
       `${currentMonthText}-20`,
