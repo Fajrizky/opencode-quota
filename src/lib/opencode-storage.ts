@@ -37,6 +37,8 @@ export interface OpenCodeMessage {
   id: string;
   sessionID: string;
   role: "user" | "assistant" | string;
+  /** Recorded assistant agent ID, projected only for usage reads. */
+  agent?: string;
   providerID?: string;
   modelID?: string;
   tokens?: OpenCodeTokens;
@@ -73,6 +75,7 @@ type ProjectedMessageRow = {
   session_id: string;
   time_created: number;
   role: unknown;
+  agent?: unknown;
   provider_id: unknown;
   model_id: unknown;
   tokens_input: unknown;
@@ -113,6 +116,7 @@ function mapRowToOpenCodeMessage(row: ProjectedMessageRow): OpenCodeMessage | nu
   const cacheRead = normalizeNumber(row.tokens_cache_read);
   const cacheWrite = normalizeNumber(row.tokens_cache_write);
   const errorType = normalizeString(row.error_type);
+  const agent = normalizeString(row.agent)?.trim();
   const hasTokens = [input, output, reasoning, cacheRead, cacheWrite].some(
     (value) => value !== undefined,
   );
@@ -121,6 +125,7 @@ function mapRowToOpenCodeMessage(row: ProjectedMessageRow): OpenCodeMessage | nu
     id: row.id,
     sessionID: row.session_id,
     role: normalizeString(row.role) ?? "unknown",
+    ...(agent ? { agent } : {}),
     providerID: normalizeString(row.provider_id),
     modelID: normalizeString(row.model_id),
     tokens: hasTokens
@@ -401,6 +406,10 @@ const USAGE_MESSAGE_COLUMNS = [
   "message.session_id AS session_id",
   "message.time_created AS time_created",
   "message.type AS role",
+  // json_extract alone would also return objects and arrays serialized as strings.
+  `CASE WHEN message.type = 'assistant' AND json_valid(message.data)
+    THEN CASE WHEN json_type(message.data, '$.agent') = 'text'
+      THEN json_extract(message.data, '$.agent') END END AS agent`,
   // A failed compaction names no model: its usage stays unpriced.
   `${guardedJsonScalar("$.model.providerID", "message.data")} AS provider_id`,
   `${guardedJsonScalar("$.model.id", "message.data")} AS model_id`,

@@ -1,10 +1,11 @@
-import { en } from "../gui/i18n.js";
+import { en, t } from "../gui/i18n.js";
+import type { HealthStatus } from "../gui/insights-model.js";
 import { barPositions, type PickedGroup, type SurfaceRow } from "../gui/surfaces-model.js";
 import type { SurfaceSettings } from "../settings/display.js";
 import { columnsOf } from "../view/columns.js";
 import { roundedBar } from "../view/format.js";
 import { joinsPercent } from "../view/row-facts.js";
-import type { RuneNode } from "./host-types.js";
+import type { RuneColor, RuneNode } from "./host-types.js";
 import { body, ink, ui } from "./theme.js";
 
 // Rune has no intrinsic text measurement API. Budget tabular digits in points,
@@ -91,6 +92,124 @@ export function track(settings: SurfaceSettings, row: SurfaceRow, room: number, 
 }
 
 const GAP = 6;
+
+export function statusColor(status: HealthStatus) {
+  if (status === "critical" || status === "error") return "status-danger-strong";
+  if (status === "at_risk") return "status-warning";
+  if (status === "on_track") return "status-success";
+  return "text-weak";
+}
+
+type TableRow = {
+  key: string;
+  name: string;
+  value: string;
+  reset?: string;
+  when?: string;
+  status: HealthStatus;
+  note?: string;
+  error?: string;
+  labelColor?: RuneColor;
+  valueColor?: RuneColor;
+  resetColor?: RuneColor;
+  bar(room: number): RuneNode | null;
+};
+
+/** Shared column budget for the full-width Overview and Limits cards. */
+export function quotaTable(width: number, key: string, rows: TableRow[], used = false) {
+  const label = Math.floor(width * 0.23);
+  const reset = 100;
+  const status = 102;
+  const balance = width - label - reset - status - 3 * 14;
+  const value = Math.min(
+    Math.floor(balance / 2),
+    Math.max(48, ...rows.map((row) => points(row.value))),
+  );
+  const room = balance - value - 10;
+  const line = { w: "full", align: "center", gap: 14 } as const;
+  const caption = { ...body, color: "text-weak" };
+  const header = ui.row({ ...line, key, pb: 8 }, [
+    ui.text(t(key === "health.columns" ? "health.providerWindow" : "health.window"), {
+      ...caption,
+      w: label,
+    }),
+    ui.text(t(used ? "health.used" : "health.remaining"), { ...caption, w: balance }),
+    ui.text(t("health.reset"), { ...caption, w: reset }),
+    ui.text(t("health.status"), { ...caption, pl: 10 }),
+  ]);
+  return ui.col({ w: "full" }, [
+    header,
+    ...rows.flatMap((row) => {
+      const bar = row.bar(room);
+      const color = statusColor(row.status);
+      const fill =
+        row.status === "on_track"
+          ? "status-success-bg"
+          : row.status === "at_risk"
+            ? "status-warning-bg"
+            : row.status === "unknown"
+              ? "surface-2"
+              : "status-danger-bg";
+      const detail = [row.when, row.note].filter(Boolean).join(" · ");
+      return [
+        ui.box({ w: "full", h: 1, fill: "border-weak" }),
+        ui.col({ key: row.key, w: "full", py: 10, gap: 3 }, [
+          ui.row(line, [
+            ui.text(row.name, {
+              ...body,
+              size: 13,
+              weight: "medium",
+              w: label,
+              wrap: true,
+              color: row.labelColor,
+            }),
+            ui.row({ w: balance, gap: 10, align: "center" }, [
+              ...(bar ? [ui.row({ w: room, align: "center" }, [bar])] : []),
+              ui.text(row.value, {
+                ...body,
+                size: 13,
+                weight: "semibold",
+                w: bar ? value : balance,
+                textAlign: bar ? "end" : "start",
+                wrap: true,
+                color: row.valueColor,
+              }),
+            ]),
+            ui.text(row.reset || "—", {
+              ...body,
+              size: 13,
+              w: reset,
+              wrap: true,
+              color: row.resetColor,
+              help: row.when,
+            }),
+            ui.row({ w: status }, [
+              ui.row({ px: 10, py: 3, radius: 12, fill, help: t("health.status." + row.status) }, [
+                ui.text(
+                  t(row.status === "unknown" ? "health.unknown" : "health.status." + row.status),
+                  { ...body, color, weight: "medium" },
+                ),
+              ]),
+            ]),
+          ]),
+          ...(detail
+            ? [
+                ui.text(detail, {
+                  size: 11.5,
+                  tabular: true,
+                  color: row.resetColor ?? "text-weak",
+                  wrap: true,
+                }),
+              ]
+            : []),
+          ...(row.error
+            ? [ui.text(row.error, { ...body, color: "status-danger-strong", wrap: true })]
+            : []),
+        ]),
+      ];
+    }),
+  ]);
+}
 
 /** One grid for a whole panel or card. Headings and second lines never enter the measurement. */
 export function grid(rows: SurfaceRow[], width: number, large = false) {

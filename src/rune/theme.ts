@@ -25,3 +25,17 @@ export function ink(
 }
 
 export const body = { size: 12, lineHeight: 17.4, tabular: true } as const;
+
+/** A number that hosts with digit animation can morph when its value changes. */
+export function metric(
+  value: number,
+  text: string,
+  props: {
+    size?: number;
+    weight?: "semibold" | "medium";
+    tabular?: boolean;
+    color?: string | object;
+  } = {},
+) {
+  return ui.metric ? ui.metric({ value, text, ...props }) : ui.text(text, props);
+}

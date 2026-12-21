@@ -1,4 +1,5 @@
-import { en } from "../gui/i18n.js";
+import { en, t } from "../gui/i18n.js";
+import { healthSummary, type HealthStatus } from "../gui/insights-model.js";
 import {
   displayOf,
   limitCards,
@@ -9,9 +10,35 @@ import {
 import type { SurfaceSettings } from "../settings/display.js";
 import { percentText } from "../view/format.js";
 import type { RuneNode, RuneServices } from "./host-types.js";
-import { grid, quotaRow } from "./rows.js";
+import { grid, quotaRow, quotaTable, track } from "./rows.js";
 import type { Screen } from "./surfaces.js";
 import { body, ink, ui } from "./theme.js";
+
+export type LimitSort = "default" | "remaining" | "reset";
+export type LimitsView = {
+  compact: boolean;
+  pinned: ReadonlySet<string>;
+  collapsed: ReadonlySet<string>;
+  sort: LimitSort;
+  onPin(id: string): void;
+  onCollapse(id: string): void;
+};
+
+function leastLeft(card: LimitCard): number {
+  let least = 101;
+  for (const row of card.rows) {
+    if (row.percent !== undefined) least = Math.min(least, row.percent);
+  }
+  return least;
+}
+
+function nextReset(card: LimitCard): number {
+  let next = Number.POSITIVE_INFINITY;
+  for (const row of card.rows) {
+    if (row.resetsAtMs !== undefined) next = Math.min(next, row.resetsAtMs);
+  }
+  return next;
+}
 
 const raised = { border: "border-weak", borderWidth: 1, radius: 12, fill: "surface-1", px: 14 };
 
@@ -46,8 +73,14 @@ function cardView(
   settings: SurfaceSettings,
   width: number,
   i18n: RuneServices["I18n"],
+  display: GuiDisplay,
+  statuses: ReadonlyMap<string, HealthStatus>,
+  view?: LimitsView,
 ) {
-  const inner = width - 2 * raised.px;
+  const compact = view?.compact === true;
+  const px = compact ? 10 : raised.px;
+  const inner = width - 2 * px;
+  const collapsed = view?.collapsed.has(card.id) === true;
   const heading = [
     ui.text(card.name, { size: 14, weight: "semibold", color: ink(settings, "provider") }),
   ];
@@ -70,21 +103,89 @@ function cardView(
         ui.text("Current", { size: 11, weight: "medium", color: "text-interactive" }),
       ]),
     );
-  const nodes = [ui.row({ align: "center", wrap: true, gap: 6 }, heading)];
+  const actions = view
+    ? [
+        ui.iconButton({
+          key: "limits.pin." + card.id,
+          icon: "pin",
+          label: t(view.pinned.has(card.id) ? "limits.unpin" : "limits.pin"),
+          help: t(view.pinned.has(card.id) ? "limits.unpin" : "limits.pin"),
+          size: "small" as const,
+          variant: "ghost" as const,
+          pressed: view.pinned.has(card.id),
+          onPress: () => view.onPin(card.id),
+        }),
+        ui.iconButton({
+          key: "limits.collapse." + card.id,
+          icon: collapsed ? "chevron-right" : "chevron-down",
+          label: t(collapsed ? "limits.expand" : "limits.collapse"),
+          help: t(collapsed ? "limits.expand" : "limits.collapse"),
+          size: "small" as const,
+          variant: "ghost" as const,
+          onPress: () => view.onCollapse(card.id),
+        }),
+      ]
+    : [];
+  const title = ui.row({ align: "center", wrap: true, gap: 6 }, heading);
+  const nodes = [
+    actions.length
+      ? ui.row({ w: "full", align: "center", wrap: true, gap: 6, justify: "between" }, [
+          title,
+          ui.row({ gap: 2, wrap: true }, actions),
+        ])
+      : title,
+  ];
   if (card.error)
     nodes.push(ui.text(card.error, { ...body, wrap: true, color: ink(settings, "error") }));
-  const sizes = grid(card.rows, inner, true);
-  for (const [index, row] of card.rows.entries()) {
-    if (index) nodes.push(ui.box({ w: "full", h: 1, fill: "border-weak" }));
-    const when =
-      row.resetsAtMs !== undefined && row.reset
-        ? en["limits.resetsIn"].replace("{{time}}", row.reset) +
-          " · " +
-          i18n.Date(row.resetsAtMs, "monthDayTime")
-        : undefined;
-    nodes.push(quotaRow(settings, row, sizes, when));
+  const wide = !compact && width >= 680;
+  const sizes = grid(card.rows, inner, !compact);
+  const resetAt = (row: LimitCard["rows"][number]) =>
+    row.resetsAtMs !== undefined && row.reset
+      ? en["limits.resetsIn"].replace("{{time}}", row.reset) +
+        " · " +
+        i18n.Date(row.resetsAtMs, "monthDayTime")
+      : undefined;
+  if (!collapsed && wide && card.rows.length) {
+    nodes.push(
+      quotaTable(
+        inner - 2,
+        "limits.columns." + card.id,
+        card.rows.map((row) => ({
+          key: "limits.row." + card.id + ":" + row.id,
+          name: row.name,
+          value: row.value.replace(/^(\d+%) (left|used)$/u, "$1"),
+          reset: row.reset,
+          when: row.percent === undefined ? undefined : (resetAt(row) ?? en["limits.noReset"]),
+          status: statuses.get(card.id + ":" + row.id) ?? "unknown",
+          note: row.pace?.words,
+          labelColor: ink(settings, "label", row),
+          valueColor: ink(settings, row.percent === undefined ? "value" : "percent", row),
+          resetColor: ink(settings, "reset", row),
+          bar: (room) => track(settings, row, room, true),
+        })),
+        display.words.percent === "used",
+      ),
+    );
+  } else if (!collapsed) {
+    for (const [index, row] of card.rows.entries()) {
+      if (index) nodes.push(ui.box({ w: "full", h: 1, fill: "border-weak" }));
+      nodes.push(quotaRow(settings, row, sizes, resetAt(row)));
+    }
   }
-  return ui.col({ ...raised, w: width, pt: 12, pb: 8, gap: 12, shrink: true, minW: 0 }, nodes);
+  return ui.col(
+    {
+      ...raised,
+      key: "limits.card." + card.id,
+      w: width,
+      px,
+      pt: compact ? 8 : 12,
+      pb: compact ? 6 : 8,
+      gap: compact ? 8 : 12,
+      shrink: true,
+      minW: 0,
+    },
+    nodes,
+  );
 }
 
 export function limits(
@@ -92,14 +193,28 @@ export function limits(
   width: number,
   i18n: RuneServices["I18n"],
   provider?: string,
+  view?: LimitsView,
 ) {
   const { snapshot, settings } = screen;
   const content: RuneNode[] = [];
   if (screen.message)
     content.push(
-      ui.text(screen.message, {
-        color: screen.state === "error" ? ink(settings, "error") : "text-weak",
-      }),
+      screen.state === "error"
+        ? ui.row({ key: "limits.error", w: "full", gap: 8, wrap: true, align: "center" }, [
+            ui.text(screen.message, {
+              color: ink(settings, "error"),
+              wrap: true,
+              grow: 1,
+            }),
+            ui.button({
+              key: "limits.retry",
+              text: t("window.retry"),
+              size: "small",
+              variant: "neutral",
+              onPress: () => screen.refresh(),
+            }),
+          ])
+        : ui.text(screen.message, { color: "text-weak" }),
     );
   if (snapshot) {
     const display = displayOf(snapshot, screen.preferences.draft()?.saved() ? settings : undefined);
@@ -116,22 +231,54 @@ export function limits(
           ),
         ]),
       );
-    const cards = limitCards(snapshot, display, Date.now(), provider);
+    const now = Date.now();
+    const cards = limitCards(snapshot, display, now, provider);
+    if (view) {
+      const rank = new Map(cards.map((card, index) => [card.id, index]));
+      cards.sort((a, b) => {
+        const pinned = Number(view.pinned.has(b.id)) - Number(view.pinned.has(a.id));
+        if (pinned) return pinned;
+        if (view.sort === "remaining") {
+          const diff = leastLeft(a) - leastLeft(b);
+          if (diff) return diff;
+        } else if (view.sort === "reset") {
+          const diff = nextReset(a) - nextReset(b);
+          if (diff) return diff;
+        }
+        return (rank.get(a.id) ?? 0) - (rank.get(b.id) ?? 0);
+      });
+    }
     if (!cards.length) content.push(ui.text(en["limits.none"], { color: "text-weak" }));
     const room = width - 32;
     const columns = room >= 2 * 380 + 12 && cards.length > 1 ? 2 : 1;
     const cardWidth = Math.floor((room - (columns - 1) * 12) / columns);
+    const statuses = new Map(
+      !view?.compact && room >= 680 && (columns === 1 || cards.length % 2)
+        ? healthSummary(snapshot, now, provider, display)?.rows.map(
+            (row) => [row.key, row.status] as const,
+          )
+        : [],
+    );
     for (let index = 0; index < cards.length; index += columns) {
+      const group = cards.slice(index, index + columns);
       content.push(
         ui.row(
           { w: "full", gap: 12, align: "start" },
-          cards
-            .slice(index, index + columns)
-            .map((card) => cardView(card, settings, cardWidth, i18n)),
+          group.map((card) =>
+            cardView(
+              card,
+              settings,
+              group.length === 1 ? room : cardWidth,
+              i18n,
+              display,
+              statuses,
+              view,
+            ),
+          ),
         ),
       );
     }
-    if (cards.length) content.push(legend(display, settings));
+    if (cards.length && !view?.compact) content.push(legend(display, settings));
   }
   return content;
 }

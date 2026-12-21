@@ -772,6 +772,54 @@ describe("TUI quota client", () => {
       }
     });
 
+    it("retries a timed-out snapshot before reporting the failure", async () => {
+      vi.useFakeTimers();
+      const { client, rpc, onFailure, warn } = retryHarness();
+      try {
+        rpc.snapshot
+          .mockRejectedValueOnce(new Error("Quota request timed out"))
+          .mockResolvedValueOnce({ snapshot: snapshot(10, 7) });
+        const stop = client.start();
+        client.watch("ses_1");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(rpc.snapshot).toHaveBeenCalledTimes(1);
+        expect(onFailure).not.toHaveBeenCalled();
+        expect(warn).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(rpc.snapshot).toHaveBeenCalledTimes(2);
+        expect(client.snapshot("ses_1")).toMatchObject({
+          revision: 10,
+          sessionTokens: { input: 7 },
+        });
+        expect(onFailure).not.toHaveBeenCalled();
+        stop();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("reports a timeout after both automatic retries also time out", async () => {
+      vi.useFakeTimers();
+      const { client, rpc, onFailure, warn } = retryHarness();
+      try {
+        rpc.snapshot.mockRejectedValue(new Error("Quota request timed out"));
+        const stop = client.start();
+        client.watch("ses_1");
+        await vi.advanceTimersByTimeAsync(0);
+        expect(rpc.snapshot).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1_500);
+        expect(rpc.snapshot).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(rpc.snapshot).toHaveBeenCalledTimes(3);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(onFailure).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledTimes(1);
+        stop();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
     it("tracks exhausted rpc.unavailable bursts per directory", async () => {
       vi.useFakeTimers();
       const { client, host, rpc, onFailure, warn } = retryHarness();

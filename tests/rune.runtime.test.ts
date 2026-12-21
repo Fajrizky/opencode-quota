@@ -16,6 +16,7 @@ import {
   tracks,
   type Tree,
 } from "./helpers/rune-host.js";
+import { REPORT } from "./helpers/usage-report.js";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -37,30 +38,38 @@ describe("shipped Rune window in a restricted VM", () => {
     expect(h.commands.quota.title).toBe("Quota");
     h.commands.quota.run();
     expect(h.open).toHaveBeenCalledWith("quota");
-    expect(JSON.stringify(h.status())).toContain("Asking the server");
+    expect(JSON.stringify(h.status())).toContain("Reading OpenCode");
+    h.calls[1].reply({ report: REPORT });
     h.calls[0].finish(answer("Orchid", 1, { "colors.good": "#112233" }));
     await settle();
+    const body = keyed(h.status(), "view.body");
+    expect(body.opacity).toBeLessThan(1);
+    expect(body.offset?.x).toBeLessThan(0);
+    await vi.advanceTimersByTimeAsync(200);
     expect(vi.getTimerCount()).toBe(2);
+    expect(keyed(h.status(), "view.body").opacity).toBeUndefined();
     expect(JSON.stringify(h.status())).toContain("Orchid");
     expect(JSON.stringify(h.render())).toContain("#112233");
     expect(h.title.show()?.label).toContain("Orchid");
     expect(h.composer.show(props)?.label).toContain("74%");
     expect(JSON.stringify(h.strip())).toContain("Orchid");
-    named(h.status(), "Refresh").onPress!();
+    keyed(h.status(), "refresh").onPress!();
     h.commands.refresh.run();
-    expect(h.calls).toHaveLength(2);
-    expect(h.calls[1]).toMatchObject({
+    expect(h.calls).toHaveLength(4);
+    expect(h.calls[2]).toMatchObject({
       method: "refresh",
       input: { reason: "manual", sessionID: "a" },
       options: { server: "local", directory: "/one", timeout: 60 },
     });
-    h.calls[1].finish(answer("Updated", 2));
+    expect(h.calls[3].method).toBe("usage");
+    h.calls[3].reply({ report: REPORT });
+    h.calls[2].finish(answer("Updated", 2));
     await settle();
     expect(JSON.stringify(h.status())).toContain("Updated");
     h.dispose();
   });
 
-  it("opens Limits from strip, panel and pills without treating a press event as a usage tab", async () => {
+  it("opens Overview from strip, panel and pills without treating a press event as a usage tab", async () => {
     const h = await loaded(answer("Orchid"));
     const event = { type: "press", ...props };
     const strip = nodes(h.strip()).find((node) => node.help?.includes("Orchid"))!;
@@ -74,10 +83,11 @@ describe("shipped Rune window in a restricted VM", () => {
     for (const run of actions) {
       run(event);
       const dialog = h.status();
-      expect(keyed(dialog, "view.limits").pressed).toBe(true);
+      expect(keyed(dialog, "view.overview").pressed).toBe(true);
       expect(JSON.stringify(dialog)).not.toContain("[object Object]");
-      expect(h.calls.map((call) => call.method)).toEqual(["snapshot"]);
     }
+    expect(h.calls.filter((call) => call.method === "snapshot")).toHaveLength(1);
+    expect(h.calls.filter((call) => call.method === "usage")).toHaveLength(actions.length);
     expect(h.open).toHaveBeenCalledTimes(actions.length);
     h.dispose();
   });
@@ -121,13 +131,15 @@ describe("shipped Rune window in a restricted VM", () => {
       h.commands.quota.run();
       expect(h.open).toHaveBeenCalledWith("quota");
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(h.calls[1]).toMatchObject({
+      const snapshots = h.calls.filter((call) => call.method === "snapshot");
+      expect(snapshots[1]).toMatchObject({
         method: "snapshot",
         input: {},
         options: { server: "local", timeout: 60 },
       });
       h.connected.emit(true);
-      expect(h.calls).toHaveLength(2);
+      expect(h.calls.filter((call) => call.method === "snapshot")).toHaveLength(2);
+      expect(h.calls.some((call) => call.method === "usage")).toBe(true);
       h.dispose();
       expect(vi.getTimerCount()).toBe(0);
     },
@@ -155,7 +167,7 @@ describe("shipped Rune window in a restricted VM", () => {
       const h = host();
       const old = h.status();
       h.route({ ...first, id: "b", directory });
-      named(old, "Refresh").onPress!();
+      keyed(old, "refresh").onPress!();
       expect(h.calls).toHaveLength(2);
       const next = { sessionId: "b", directory };
       h.calls[1].finish({ ...answer("Second"), sessionID: "b" });
@@ -699,6 +711,7 @@ describe("shipped Rune window in a restricted VM", () => {
   it("withdraws contributions, cancels timers and subscriptions, and ignores late results", async () => {
     const h = host();
     h.commands.quota.run();
+    h.calls[1].fail("cancel loading");
     h.calls[0].finish(answer("Ready", 1, { "statusLine.autoScrollSeconds": 2 }));
     await settle();
     expect(h.listeners()).toBe(11);
@@ -709,10 +722,10 @@ describe("shipped Rune window in a restricted VM", () => {
     expect(h.close).toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
     const redraws = h.redraw.mock.calls.length;
-    h.calls[1].finish(answer("Late", 2));
+    h.calls[2].finish(answer("Late", 2));
     await vi.advanceTimersByTimeAsync(120000);
     expect(h.redraw).toHaveBeenCalledTimes(redraws);
-    expect(h.calls).toHaveLength(2);
+    expect(h.calls).toHaveLength(3);
     expect(h.show).not.toHaveBeenCalled();
   });
 
@@ -1318,6 +1331,67 @@ describe("native Rune quota layouts", () => {
     h.dispose();
   });
 
+  it.each([
+    [1, [848]],
+    [2, [418, 418]],
+    [3, [418, 418, 848]],
+  ] as const)(
+    "gives an unpaired Limits card the full width with %i providers",
+    async (count, widths) => {
+      const snapshot = comparison();
+      snapshot.providers.push(
+        providerSnapshot("third", "Third", [
+          quotaRow("third.week", { label: "Weekly", percentRemaining: 55 }),
+        ]),
+      );
+      snapshot.providers.length = count;
+      const h = await loaded(snapshot);
+      for (const width of [1280, 452]) {
+        h.strip({ ...props, width });
+        const cards = nodes(h.status()).filter((node) => node.key?.startsWith("limits.card."));
+        expect(cards.map((card) => card.w)).toEqual(
+          width === 1280 ? widths : widths.map(() => 388),
+        );
+        for (const card of cards) {
+          const columns = nodes(card).some((node) => node.key?.startsWith("limits.columns."));
+          expect(columns).toBe(card.w === 848);
+        }
+      }
+      h.dispose();
+    },
+  );
+  it("preserves reset and pace when filtering to one Limits table and switching to compact rows", async () => {
+    const h = await loaded(comparison());
+    h.strip({ ...props, width: 1280 });
+    keyed(h.status(), "filter.openai").onPress!();
+    const card = () => nodes(h.status()).find((node) => node.key?.startsWith("limits.card."))!;
+    const labels = () =>
+      nodes(card())
+        .map((node) => node.text)
+        .join(" ");
+    const columns = () => nodes(card()).some((node) => node.key?.startsWith("limits.columns."));
+    expect(keyed(h.status(), "filter.openai").pressed).toBe(true);
+    expect(nodes(h.status()).filter((node) => node.key?.startsWith("limits.card."))).toHaveLength(
+      1,
+    );
+    expect(labels()).toContain("OpenAI/Codex");
+    expect(card().w).toBe(848);
+    expect(columns()).toBe(true);
+    expect(labels()).toMatch(/resets in 3h · monthDayTime.*runs out in/u);
+    nodes(card()).find((node) => node.help === "Collapse")!.onPress!();
+    expect(columns()).toBe(false);
+    expect(labels()).not.toContain("runs out in");
+    nodes(card()).find((node) => node.help === "Expand")!.onPress!();
+    expect(columns()).toBe(true);
+    keyed(h.status(), "limits.compact").onPress!();
+    expect(columns()).toBe(false);
+    expect(labels()).toMatch(/3h.*runs out in/u);
+    keyed(h.status(), "limits.compact").onPress!();
+    h.strip({ ...props, width: 452 });
+    expect(columns()).toBe(false);
+    expect(labels()).toMatch(/resets in 3h · monthDayTime.*runs out in/u);
+    h.dispose();
+  });
   it("fits two Limits cards or stacks them, with totals, checked ages, native dates, a key and refresh progress", async () => {
     const snapshot = comparison({ "colors.warningBelow": 44, "colors.lowBelow": 15 });
     const h = await loaded(snapshot);
@@ -1328,10 +1402,13 @@ describe("native Rune quota layouts", () => {
     const tree = h.status();
     expect(tree.h).toBe("full");
     expect(tree.children![1]).toMatchObject({ scrollY: true, shrink: true, grow: 1, minH: 0 });
-    expect(named(tree, "Limits")).toMatchObject({ weight: "semibold" });
-    expect(tree.children![1].children![0]).toMatchObject({ w: "full", py: 8 });
+    expect(named(tree, "Quota Insights")).toMatchObject({ weight: "semibold" });
+    expect(keyed(tree, "view.limits")).toMatchObject({ text: "Limits", pressed: true });
+    expect(keyed(tree, "limits.controls").kind).toBe("row");
+    expect(nodes(tree.children![1]).some((node) => node.w === "full" && node.py === 8)).toBe(true);
+    const strip = nodes(tree.children![1]).find((node) => node.w === "full" && node.py === 8);
     for (const text of ["Input 1.20K", "Cached 0", "Output 3.10K"])
-      expect(named(tree, text)).toMatchObject({ tabular: true });
+      expect(named(strip!, text)).toMatchObject({ tabular: true });
     const rows = cardRows(tree);
     expect(rows).toHaveLength(1);
     expect(rows[0].children).toHaveLength(2);
@@ -1374,10 +1451,18 @@ describe("native Rune quota layouts", () => {
     ).not.toMatch(/Cost|Tokens/u);
     h.strip({ ...props, width: 640 });
     expect(cardRows(h.status())).toHaveLength(2);
-    const refresh = named(tree, "Refresh");
-    expect(refresh).toMatchObject({ size: "small", variant: "neutral", loading: false });
+    expect(keyed(h.status(), "limits.controls").kind).toBe("col");
+    const refresh = keyed(tree, "refresh");
+    expect(refresh).toMatchObject({
+      icon: "refresh",
+      label: "Refresh",
+      help: "Refresh",
+      size: "small",
+      variant: "ghost",
+      disabled: false,
+    });
     refresh.onPress!();
-    expect(named(h.status(), "Refresh")).toMatchObject({ loading: true });
+    expect(keyed(h.status(), "refresh")).toMatchObject({ disabled: true });
     h.calls[1].fail("disconnected");
     await settle();
     expect(JSON.stringify(h.status())).toContain("disconnected");
@@ -1389,6 +1474,7 @@ describe("native Rune quota layouts", () => {
 it("refreshes the open dialog on every width transition even with the strip hidden", async () => {
   const h = await loaded(comparison({ "statusLine.show": false }));
   h.commands.quota.run();
+  keyed(h.status(), "view.limits").onPress!();
   h.refreshDialog.mockClear();
   for (const width of [1280, 640, 1280]) {
     expect(h.strip({ ...props, width })).toBeNull();

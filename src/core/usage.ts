@@ -124,6 +124,17 @@ export type UsageModelRow = UsageRow & {
   days: Array<{ date: string; costUsd: number; tokens: number; priced: boolean }>;
 };
 
+export type UsageAgentRow = {
+  agent: string;
+  providerID: string;
+  modelID: string;
+  role: "parent" | "child";
+  tokens: UsageTokens;
+  requests: number;
+  costUsd: number;
+  unpricedTokens: number;
+};
+
 export type UsageReport = {
   range: UsageRange;
   /** The time window (epoch ms, both included); absent for "all" and "session". */
@@ -149,6 +160,8 @@ export type UsageReport = {
   providers: UsageProviderRow[];
   /** Most cost first, then most tokens. */
   models: UsageModelRow[];
+  /** One row per recorded agent, provider, model and session role. Absent on older servers. */
+  agents?: UsageAgentRow[];
   /** Every local day of the range (or from the first to the last message), oldest first. */
   days: UsageDayRow[];
   /**
@@ -447,6 +460,7 @@ async function buildUsageReport(
   const topSessionIDs = new Map<string, string>();
   const providers = new Map<string, { tally: Tally; sessions: Set<string>; requests: number }>();
   const models = new Map<string, ModelTally>();
+  const agents = new Map<string, UsageAgentRow>();
   const days = new Map<string, Tally>();
   let firstMs = Number.POSITIVE_INFINITY;
   let lastMs = Number.NEGATIVE_INFINITY;
@@ -483,9 +497,28 @@ async function buildUsageReport(
       );
       const date = localDate(createdMs);
 
+      const rawAgent = sanitizeSingleLineDisplayText(message.agent ?? "");
+      const agent = rawAgent || (modelID && modelID !== "unknown" ? modelID : "Unknown");
+      const role = sessionsIndex[message.sessionID]?.parentID ? "child" : "parent";
+      const agentKey = JSON.stringify([agent, providerID, modelID, role]);
+      const agentRow = entryFor(agents, agentKey, () => ({
+        agent,
+        providerID,
+        modelID,
+        role,
+        tokens: { processed: 0, cachedInput: 0, uncachedInput: 0, output: 0 },
+        requests: 0,
+        costUsd: 0,
+        unpricedTokens: 0,
+      }));
+      if (isRequest) agentRow.requests += 1;
+      agentRow.costUsd += use.costUsd;
+      if (!use.priced) agentRow.unpricedTokens += use.tokens.processed;
+
       addUse(total, use);
       for (const kind of ["processed", "cachedInput", "uncachedInput", "output"] as const) {
         totalTokens[kind] += use.tokens[kind];
+        agentRow.tokens[kind] += use.tokens[kind];
       }
       addByType(tokensByType, use.tokensByType);
       addByType(costByType, use.costByType);
@@ -578,6 +611,7 @@ async function buildUsageReport(
           a.providerID.localeCompare(b.providerID) ||
           a.modelID.localeCompare(b.modelID),
       ),
+    agents: [...agents.values()],
     days: dayList.map((date) => ({ date, ...toRow(days.get(date) ?? emptyTally(), rowTotal) })),
   };
 }

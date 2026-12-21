@@ -16,7 +16,7 @@ import { createToasts } from "../tui/toasts.js";
 import { listenForTurns } from "../tui/turn-events.js";
 import { columnsOf, sliceColumns, truncateColumns } from "../view/columns.js";
 import { toastSentences } from "../view/text.js";
-import type { QuotaDialog } from "./dialog.js";
+import type { QuotaDialog, Tab } from "./dialog.js";
 import type { RuneProps, RuneServices, RuneContext } from "./host-types.js";
 import { addPanel } from "./panel.js";
 import { details } from "./rows.js";
@@ -34,7 +34,7 @@ export type Screen = Scope & {
   page: number;
   paged(next: number): void;
   move(page: number): void;
-  open(tab?: "limits" | "cost" | "tokens"): void;
+  open(tab?: Tab): void;
   refresh(): void;
   testToast(description: string, seconds: number): void;
   activity: "idle" | "refreshing";

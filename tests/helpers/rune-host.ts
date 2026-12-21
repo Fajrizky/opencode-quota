@@ -156,6 +156,7 @@ export function host(
   initial: RuneSession | null = first,
   selectedServer: string | null = null,
   composerDirectory = "",
+  reducedMotion: () => boolean = () => false,
 ) {
   let session = initial;
   const routed = signal<RuneSession | undefined>();
@@ -192,7 +193,7 @@ export function host(
   const visibility = signal<boolean>();
   const services: RuneServices = {
     Composer: { Directory: () => composerDirectory },
-    App: { VisibilityChanged: visibility },
+    App: { VisibilityChanged: visibility, ReducedMotion: reducedMotion },
     Servers: { Current: () => session?.serverId ?? selectedServer },
     Sessions: { Routed: () => session, RoutedChanged: routed, Changed: updated },
     Server: {
@@ -308,6 +309,8 @@ export function host(
     row: (options, children) => ({ ...box(options, children), kind: "row" }),
     col: (options, children) => ({ ...box(options, children), kind: "col" }),
     button: (options) => options,
+    metric: (options) => options,
+    iconButton: (options) => options,
     pill: (options) => ({ ...options, key: options.key ?? "pill" }),
     select: (options) => options,
     switch: (options) => options,

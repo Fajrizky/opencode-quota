@@ -3,7 +3,7 @@ import { en } from "../gui/i18n.js";
 import { surfaceSettings } from "../gui/surface-settings.js";
 import { createHostSignalFactory } from "../lib/signal.js";
 import { createEditors } from "./controls.js";
-import { createDialog } from "./dialog.js";
+import { createDialog, type Tab } from "./dialog.js";
 import type { RuneSession, RuneContribution, RuneProps, RuneContext } from "./host-types.js";
 import { localClient, localEvents, type Scope } from "./rpc-transport.js";
 import { createSettingsPageState } from "./settings-state.js";
@@ -41,6 +41,7 @@ export default plugin.defineWindow((ctx) => {
   const layout = ctx.GetService("Layout");
   const side = createSideWidth(ctx.id, layout);
   const theme = ctx.GetService("Theme");
+  const app = ctx.GetService("App");
   const dialog = ctx.GetService("Dialog");
   const listen = localEvents(server);
   let windowState: WindowState = { state: "offline" };
@@ -126,7 +127,14 @@ export default plugin.defineWindow((ctx) => {
       active,
       sessionID,
     );
-    const quotaDialog = createDialog(quota, scope, dialogEditors, active, invalidate);
+    const quotaDialog = createDialog(
+      quota,
+      scope,
+      dialogEditors,
+      active,
+      invalidate,
+      () => app?.ReducedMotion?.() === true,
+    );
     const stopTurns = toasts.watch(scope, quota, listen, active, preferences.preview);
     let scroll: { timer: ReturnType<typeof setInterval>; seconds: number } | undefined;
     let page = 0;
@@ -174,9 +182,9 @@ export default plugin.defineWindow((ctx) => {
         refresh,
         activity,
         version: JSON.stringify([key, version, theme.Current().id]),
-        open(tab?: "limits" | "cost" | "tokens") {
+        open(tab?: Tab) {
           if (!active()) return;
-          quotaDialog.ask(tab === "cost" || tab === "tokens" ? tab : "limits");
+          quotaDialog.ask(tab ?? "overview");
           dialog.Open("quota");
         },
         paged(next: number) {
@@ -206,6 +214,7 @@ export default plugin.defineWindow((ctx) => {
         side.cancel();
         unwatch();
         stopTurns();
+        quotaDialog.dispose();
         dialogEditors.detach();
         settingsEditors.detach();
         if (scroll) clearInterval(scroll.timer);

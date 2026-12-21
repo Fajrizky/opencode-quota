@@ -19,9 +19,14 @@ import {
   LOW_CACHE_MARK,
 } from "../view/format.js";
 import type { RuneNode } from "./host-types.js";
-import { body, ui } from "./theme.js";
+import { cacheCard, heatmapCard, trendsCard } from "./insights.js";
+import { body, metric, ui } from "./theme.js";
 
 export type Detail = { state: "summary"; by: UsageBreakdown } | { state: "model"; key: string };
+export const CHART_REVEAL_MS = 460;
+const CHART_GROW_MS = 260;
+const CHART_STAGGER_MS = 16;
+const CHART_STAGGER_STEPS = 12;
 type ReportProps = {
   report: UsageReport;
   mode: UsageMode;
@@ -29,9 +34,18 @@ type ReportProps = {
   width: number;
   day?: string;
   detail: Detail;
+  reveal?: number;
   selectDay(day: string): void;
   show(detail: Detail): void;
 };
+
+function barGrowth(reveal: number, index: number): number {
+  const elapsed =
+    Math.max(0, Math.min(1, reveal)) * CHART_REVEAL_MS -
+    Math.min(index, CHART_STAGGER_STEPS) * CHART_STAGGER_MS;
+  const local = Math.max(0, Math.min(1, elapsed / CHART_GROW_MS));
+  return 1 - Math.pow(1 - local, 3);
+}
 const colors = ["#5489ed", "#36b89a", "#eea640", "#ad81eb", "#eb728a", "#8196aa"];
 const series = (index: number) => ui.hex(colors[index]);
 const muted = { ...body, color: "text-weak" };
@@ -47,32 +61,43 @@ const card = {
   gap: 10,
 } as const;
 
-function figures(items: [string, string][]) {
+function figures(items: ([string, string] | [string, string, number])[]) {
   return ui.row(
     { ...card, wrap: true, gap: 16 },
-    items.map(([label, text]) =>
+    items.map(([label, text, value]) =>
       ui.col({ grow: 1, gap: 3 }, [
         ui.text(label, muted),
-        ui.text(text, { size: 16, weight: "semibold", tabular: true }),
+        value === undefined
+          ? ui.text(text, { size: 16, weight: "semibold", tabular: true })
+          : metric(value, text, { size: 16, weight: "semibold", tabular: true }),
       ]),
     ),
   );
 }
 
-function shares(width: number, parts: { color: number; share: number; label: string }[]) {
+function shares(
+  width: number,
+  parts: { id: string; color: number; share: number; label: string }[],
+) {
   return ui.col({ w: "full", gap: 7 }, [
     ui.row(
       { w: width, h: 8, radius: 4, clip: true, fill: "surface-2" },
       parts
         .filter((p) => p.share > 0)
         .map((part) =>
-          ui.box({ fill: series(part.color), h: 8, w: width * part.share, help: part.label }),
+          ui.box({
+            key: "share.fill." + part.id,
+            fill: series(part.color),
+            h: 8,
+            w: width * part.share,
+            help: part.label,
+          }),
         ),
     ),
     ui.row(
       { wrap: true, gap: 12 },
       parts.map((part) =>
-        ui.row({ gap: 5, align: "center", shrink: true, minW: 0 }, [
+        ui.row({ key: "share.legend." + part.id, gap: 5, align: "center", shrink: true, minW: 0 }, [
           ui.box({ w: 9, h: 9, radius: 3, fill: series(part.color) }),
           ui.text(part.label, { ...body, wrap: true, shrink: true, minW: 0 }),
         ]),
@@ -87,6 +112,7 @@ function byType(data: UsageByType, mode: UsageMode, width: number) {
     shares(
       width,
       typeShares(data).map(({ type, value, share }, color) => ({
+        id: type,
         color,
         share,
         label:
@@ -113,7 +139,7 @@ function dailyCost(value: number) {
 
 // The axis stays beside the plot. Long histories scroll horizontally at a minimum
 // hit width, while short ranges expand to fill the measured dialog.
-function daily(chart: ChartData, { day, mode, width, selectDay }: ReportProps) {
+function daily(chart: ChartData, { day, mode, width, selectDay, reveal = 1 }: ReportProps) {
   const { dates, series: lines } = chart;
   const title = heading(t(mode === "cost" ? "usage.dailyCost" : "usage.dailyTokens"));
   if (dates.length < 2)
@@ -136,10 +162,18 @@ function daily(chart: ChartData, { day, mode, width, selectDay }: ReportProps) {
   const bars = dates.map((date, index) => {
     const help = description(index);
     const slices: RuneNode[] = [];
+    const growth = barGrowth(reveal, index);
     for (const line of lines) {
-      const value = line.values[index] ?? 0;
-      if (value > 0)
-        slices.push(ui.box({ w: "full", h: (value * height) / top, fill: series(line.color) }));
+      const value = (line.values[index] ?? 0) * growth;
+      if (value > 0.05)
+        slices.push(
+          ui.box({
+            key: "slice." + line.providerID,
+            w: "full",
+            h: (value * height) / top,
+            fill: series(line.color),
+          }),
+        );
     }
     return ui.col(
       {
@@ -150,6 +184,9 @@ function daily(chart: ChartData, { day, mode, width, selectDay }: ReportProps) {
         h: height,
         justify: "end",
         fill: day === date ? "surface-2" : undefined,
+        hover: "surface-hover",
+        hoverTransition: 0.12,
+        cursor: "pointer",
         onPress: () => selectDay(date),
       },
       slices.reverse(),
@@ -176,7 +213,12 @@ function daily(chart: ChartData, { day, mode, width, selectDay }: ReportProps) {
         ]),
       ]),
     ]),
-    ...(selected >= 0 ? [ui.text(description(selected), { ...body, wrap: true })] : []),
+    ui.text(selected >= 0 ? description(selected) : t("usage.pickDay"), {
+      ...body,
+      wrap: true,
+      minH: 18,
+      ...(selected >= 0 ? {} : { color: "text-weak" }),
+    }),
   ]);
 }
 
@@ -234,7 +276,14 @@ function breakdown(props: ReportProps, by: UsageBreakdown) {
           ui.row(
             { w: "full", h: 5, fill: "surface-2", radius: 3, clip: true },
             row.share > 0
-              ? [ui.box({ w: width * row.share, h: 5, fill: series(row.color ?? 0) })]
+              ? [
+                  ui.box({
+                    key: "bar.breakdown." + row.key,
+                    w: width * row.share,
+                    h: 5,
+                    fill: series(row.color ?? 0),
+                  }),
+                ]
               : [],
           ),
           ui.text(other + (mode === "cost" ? " tokens" : "") + cache, {
@@ -281,19 +330,36 @@ export function usage(props: ReportProps): RuneNode[] {
   }
   const cost = mode === "cost";
   const { tokens } = view;
-  const stats: [string, string][] = [
-    [t("usage.requests"), formatCount(view.requests)],
-    [t("usage.processedTokens"), formatTokens(tokens.processed)],
-    [t("usage.cachedInput"), formatTokens(tokens.cachedInput)],
-    [t("usage.uncachedInput"), formatTokens(tokens.uncachedInput)],
-    [t("usage.output"), formatTokens(tokens.output)],
+  const average = view.requests
+    ? cost
+      ? view.total / view.requests
+      : Math.round(view.total / view.requests)
+    : undefined;
+  const stats: ([string, string] | [string, string, number])[] = [
+    [t("usage.requests"), formatCount(view.requests), view.requests],
+    ...(view.requests > 0
+      ? [
+          [
+            t(cost ? "usage.avgCost" : "usage.avgTokens"),
+            cost ? formatUsd(average!) : formatTokens(average!),
+            average!,
+          ] as [string, string, number],
+        ]
+      : []),
+    [t("usage.processedTokens"), formatTokens(tokens.processed), tokens.processed],
+    [t("usage.cachedInput"), formatTokens(tokens.cachedInput), tokens.cachedInput],
+    [t("usage.uncachedInput"), formatTokens(tokens.uncachedInput), tokens.uncachedInput],
+    [t("usage.output"), formatTokens(tokens.output), tokens.output],
   ];
-  if (view.cacheSavingsUsd !== undefined)
-    stats.push([t("usage.cacheSavings"), formatUsd(view.cacheSavingsUsd)]);
   return [
     ui.col(card, [
+      heading(t(cost ? "usage.totalCost" : "usage.totalTokens")),
       ui.row({ gap: 12, align: "center", wrap: true }, [
-        ui.text(amount(mode)(view.total), { size: 26, tabular: true, weight: "semibold" }),
+        metric(view.total, amount(mode)(view.total), {
+          size: 26,
+          tabular: true,
+          weight: "semibold",
+        }),
         ui.text(t(cost ? "usage.apiEstimate" : "usage.processed"), muted),
         ui.text(
           t(view.sessions === 1 ? "usage.sessions.one" : "usage.sessions.other", {
@@ -305,6 +371,7 @@ export function usage(props: ReportProps): RuneNode[] {
       shares(
         width - 26,
         view.providers.map((p) => ({
+          id: p.providerID,
           color: p.color,
           share: p.share,
           label:
@@ -326,7 +393,17 @@ export function usage(props: ReportProps): RuneNode[] {
         ]
       : []),
     daily(view.chart, props),
+    ...heatmapCard({
+      report,
+      mode,
+      provider,
+      width,
+      day: props.day,
+      selectDay: props.selectDay,
+    }),
+    ...trendsCard({ report, mode, provider }),
     figures(stats),
+    ...cacheCard({ report, provider }),
     byType(view.byType, mode, width),
     breakdown(props, detail.state === "summary" ? detail.by : "model"),
   ];

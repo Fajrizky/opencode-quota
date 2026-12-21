@@ -1,5 +1,19 @@
 /** OpenCode's usage history as the Usage tab tests use it, and the dates typed for it. */
+import { DatabaseSync } from "node:sqlite";
 import { writeSessionDatabase } from "./session-database.js";
+
+/** Populate the top-level assistant agent field, including malformed test values. */
+export function setMessageAgents(databasePath: string, agents: Record<string, unknown>): void {
+  const db = new DatabaseSync(databasePath);
+  try {
+    const update = db.prepare(
+      "UPDATE session_message SET data = json_set(data, '$.agent', json(?)) WHERE id = ?",
+    );
+    for (const [id, agent] of Object.entries(agents)) update.run(JSON.stringify(agent), id);
+  } finally {
+    db.close();
+  }
+}
 
 /**
  * OpenCode's history for the Usage tab: this session a minute ago with `modelID`, and an older

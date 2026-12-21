@@ -47,10 +47,15 @@ export type RuneBox = RuneLayout & {
   role?: "button";
   focusable?: boolean;
   hover?: RuneColor;
+  hoverTransition?: "default" | "instant" | number;
   cursor?: "pointer";
   hoverGroup?: boolean;
   revealOnHover?: boolean;
   onHover?: (event: { entered?: boolean }) => void;
+  enter?: string;
+  exit?: string;
+  layout?: boolean;
+  offset?: { x?: number; y?: number };
   opacity?: number;
   gap?: number;
   wrap?: boolean;
@@ -140,6 +145,28 @@ export type RuneUI = {
       wrap?: boolean;
     },
   ): RuneNode;
+  metric?(
+    props: RuneLayout & {
+      value: number;
+      text: string;
+      animate?: boolean;
+      tabular?: boolean;
+      size?: number;
+      weight?: "semibold" | "medium";
+      lineHeight?: number;
+      color?: RuneColor;
+    },
+  ): RuneNode;
+  iconButton(
+    props: RuneLayout & {
+      icon: string;
+      variant?: "ghost" | "primary" | "neutral";
+      size?: "small";
+      disabled?: boolean;
+      pressed?: boolean;
+      onPress: () => void;
+    },
+  ): RuneNode;
   button(
     props: RuneLayout & {
       text: string;
@@ -147,6 +174,7 @@ export type RuneUI = {
       variant?: "ghost" | "primary" | "neutral";
       loading?: boolean;
       disabled?: boolean;
+      pressed?: boolean;
       onPress: () => void;
     },
   ): RuneNode;
@@ -169,7 +197,7 @@ export type RunePill = {
 };
 export type RuneRender = (view: RuneView, props: RuneProps) => RuneNode | null;
 export type RuneServices = {
-  App: { VisibilityChanged?: RuneSignal<boolean> };
+  App: { VisibilityChanged?: RuneSignal<boolean>; ReducedMotion?(): boolean };
   Composer: { Directory(): string };
   Server: RuneServer;
   Servers: { Current(): string | null };

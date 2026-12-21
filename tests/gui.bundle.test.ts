@@ -8,7 +8,8 @@ describe("Rune Desktop bundle", () => {
   it("publishes a window half with the package version and only local RPC privileges", () => {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     expect(pkg.exports["./gui-experimental"]).toBe("./dist/gui-experimental/plugin.toml");
-    expect(readdirSync(folder).sort()).toEqual(["init.js", "plugin.toml"]);
+    expect(readdirSync(folder).sort()).toEqual(["icons", "init.js", "plugin.toml"]);
+    expect(readdirSync(new URL("icons/", folder))).toEqual(["pin.svg"]);
     expect(readFileSync(new URL("plugin.toml", folder), "utf8").trim().split(/\r?\n/u)).toEqual([
       'id = "opencode-quota"',
       'name = "OpenCode Quota"',

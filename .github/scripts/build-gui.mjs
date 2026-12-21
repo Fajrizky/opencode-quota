@@ -1,6 +1,6 @@
 // Rune loads one CommonJS window half. Keep only the host modules external. Drop unused
 // Node imports from shared modules, and let the package check catch any live built-ins.
-import { readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isBuiltin } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,5 +29,7 @@ await build({
     },
   },
 });
+const iconsDir = path.join(root, "src/rune/icons");
+if (existsSync(iconsDir)) cpSync(iconsDir, path.join(outDir, "icons"), { recursive: true });
 const manifest = readFileSync(path.join(root, "src/rune/plugin.toml"), "utf8");
 writeFileSync(path.join(outDir, "plugin.toml"), manifest.replace("__OQ_VERSION__", version));
