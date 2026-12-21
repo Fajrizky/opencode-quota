@@ -297,6 +297,33 @@ export function agents(props: AgentsProps): RuneNode[] {
   const blending = previous !== undefined && reveal < 1;
   const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
   const mix = (from: number, to: number) => from + (to - from) * blend;
+  const previousByAgent = new Map((previousGroups ?? []).map((group) => [group.agent, group]));
+  const blendRole = (from: AgentGroup["parent"], to: AgentGroup["parent"]) => ({
+    ...to,
+    costUsd: mix(from.costUsd, to.costUsd),
+    tokens: mix(from.tokens, to.tokens),
+    requests: mix(from.requests, to.requests),
+  });
+  const displayGroups = blending
+    ? groups.map((group): AgentGroup => {
+        const old = previousByAgent.get(group.agent);
+        if (!old) return group;
+        return {
+          ...group,
+          costUsd: mix(old.costUsd, group.costUsd),
+          tokens: mix(old.tokens, group.tokens),
+          cachedInput: mix(old.cachedInput, group.cachedInput),
+          uncachedInput: mix(old.uncachedInput, group.uncachedInput),
+          output: mix(old.output, group.output),
+          requests: mix(old.requests, group.requests),
+          unpricedTokens: mix(old.unpricedTokens, group.unpricedTokens),
+          costShare: mix(old.costShare, group.costShare),
+          tokenShare: mix(old.tokenShare, group.tokenShare),
+          parent: blendRole(old.parent, group.parent),
+          child: blendRole(old.child, group.child),
+        };
+      })
+    : groups;
   const readShare = (cached: number, uncached: number) =>
     cached + uncached > 0 ? cached / (cached + uncached) : undefined;
   const blended = blending
@@ -397,7 +424,7 @@ export function agents(props: AgentsProps): RuneNode[] {
             ),
           ],
         ),
-        ...groups.map((group, index) =>
+        ...displayGroups.map((group, index) =>
           groupRow(
             group,
             mode,

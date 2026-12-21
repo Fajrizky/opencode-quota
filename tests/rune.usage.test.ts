@@ -700,18 +700,27 @@ describe("Rune usage dialog", () => {
       },
       costUsd: row.costUsd * 2,
     }));
+    const row = () => text(keyed(h.status(), "agent.build"));
+    expect(row()).toContain("$4.00");
     keyed(h.status(), "range.30d").onPress!();
     h.call("usage").reply({ report: doubled });
     await settle();
     expect(summary()).toContain("$6.00");
     expect(summary()).not.toContain("$12.00");
+    expect(row()).toContain("$4.00");
+    expect(row()).not.toContain("$8.00");
     await vi.advanceTimersByTimeAsync(96);
     expect(summary()).not.toContain("$6.00");
     expect(summary()).not.toContain("$12.00");
     expect(summary()).toMatch(/\$\d+\.\d{2}/u);
+    expect(row()).not.toContain("$4.00");
+    expect(row()).not.toContain("$8.00");
+    expect(row()).toMatch(/\$\d+\.\d{2}/u);
     await vi.advanceTimersByTimeAsync(400);
     expect(summary()).toContain("$12.00");
     expect(summary()).not.toContain("$6.00");
+    expect(row()).toContain("$8.00");
+    expect(row()).not.toContain("$4.00");
     h.dispose();
   });
   it("keeps an agent's detail open across Period changes and falls back when it leaves the report", async () => {
