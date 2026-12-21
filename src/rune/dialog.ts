@@ -1,5 +1,6 @@
 import type { GuiQuota } from "../client/gui-bridge.js";
 import { rpcErrorMessage } from "../client/quota-client.js";
+import type { QuotaSnapshot } from "../core/types.js";
 import type { UsageReport } from "../core/usage.js";
 import { t } from "../gui/i18n.js";
 import { agentGroups } from "../gui/insights-model.js";
@@ -49,6 +50,17 @@ function visible(request: Request) {
   if (request.state === "loading") return request.previous;
 }
 const dialogTabs: Tab[] = ["overview", "limits", "cost", "tokens", "agents"];
+
+function snapshotKey(snapshot: QuotaSnapshot | undefined): string {
+  if (!snapshot) return "";
+  const tokens = snapshot.sessionTokens;
+  return [
+    snapshot.revision,
+    snapshot.generatedAtMs,
+    snapshot.sourceScope ?? "",
+    tokens ? tokens.input + ":" + tokens.cachedInput + ":" + tokens.output : "",
+  ].join("|");
+}
 
 function question(choice: UsageChoice) {
   if (choice.scope !== "all") return t("scope." + choice.scope);
@@ -103,6 +115,7 @@ export function createDialog(
     progress: 1,
     startedAt: 0,
     duration: CHART_REVEAL_MS,
+    fromReport: undefined as UsageReport | undefined,
     timer: undefined as ReturnType<typeof setTimeout> | undefined,
   };
   const overviewReveal = {
@@ -111,6 +124,16 @@ export function createDialog(
     startedAt: 0,
     duration: 360,
     fromReport: undefined as UsageReport | undefined,
+    timer: undefined as ReturnType<typeof setTimeout> | undefined,
+  };
+  let trackedSnapshotKey = "";
+  let trackedSnapshot: QuotaSnapshot | undefined;
+  const snapshotReveal = {
+    active: false,
+    progress: 1,
+    startedAt: 0,
+    duration: 360,
+    fromSnapshot: undefined as QuotaSnapshot | undefined,
     timer: undefined as ReturnType<typeof setTimeout> | undefined,
   };
   const choice: UsageChoice = {
@@ -282,19 +305,22 @@ export function createDialog(
     }
     chartReveal.active = false;
     chartReveal.progress = 1;
+    chartReveal.fromReport = undefined;
   }
-  function startChartReveal(duration = CHART_REVEAL_MS) {
+  function startChartReveal(fromReport?: UsageReport, duration = CHART_REVEAL_MS) {
     if (chartReveal.timer !== undefined) {
       clearTimeout(chartReveal.timer);
       chartReveal.timer = undefined;
     }
-    if (!active() || reducedMotion()) {
+    if (!active() || reducedMotion() || fromReport === undefined) {
       chartReveal.active = false;
       chartReveal.progress = 1;
+      chartReveal.fromReport = undefined;
       return;
     }
     chartReveal.active = true;
     chartReveal.progress = 0;
+    chartReveal.fromReport = fromReport;
     chartReveal.startedAt = Date.now();
     chartReveal.duration = duration;
     const tick = () => {
@@ -308,6 +334,7 @@ export function createDialog(
       if (elapsed >= 1) {
         chartReveal.active = false;
         chartReveal.progress = 1;
+        chartReveal.fromReport = undefined;
         chartReveal.timer = undefined;
       } else {
         chartReveal.timer = setTimeout(tick, 16);
@@ -363,6 +390,52 @@ export function createDialog(
       update();
     };
     overviewReveal.timer = setTimeout(tick, 16);
+  }
+  function settleSnapshotReveal() {
+    if (snapshotReveal.timer !== undefined) {
+      clearTimeout(snapshotReveal.timer);
+      snapshotReveal.timer = undefined;
+    }
+    snapshotReveal.active = false;
+    snapshotReveal.progress = 1;
+    snapshotReveal.fromSnapshot = undefined;
+  }
+  function startSnapshotReveal(fromSnapshot: QuotaSnapshot, duration = 360) {
+    if (snapshotReveal.timer !== undefined) {
+      clearTimeout(snapshotReveal.timer);
+      snapshotReveal.timer = undefined;
+    }
+    if (!active() || reducedMotion()) {
+      settleSnapshotReveal();
+      return;
+    }
+    snapshotReveal.active = true;
+    snapshotReveal.progress = 0;
+    snapshotReveal.fromSnapshot = fromSnapshot;
+    snapshotReveal.startedAt = Date.now();
+    snapshotReveal.duration = duration;
+    const tick = () => {
+      if (!snapshotReveal.active) return;
+      if (!active()) {
+        settleSnapshotReveal();
+        return;
+      }
+      const elapsed = Math.min(
+        1,
+        (Date.now() - snapshotReveal.startedAt) / snapshotReveal.duration,
+      );
+      snapshotReveal.progress = elapsed;
+      if (elapsed >= 1) {
+        snapshotReveal.active = false;
+        snapshotReveal.progress = 1;
+        snapshotReveal.fromSnapshot = undefined;
+        snapshotReveal.timer = undefined;
+      } else {
+        snapshotReveal.timer = setTimeout(tick, 16);
+      }
+      update();
+    };
+    snapshotReveal.timer = setTimeout(tick, 16);
   }
   function ask(tab: Tab, reset = true) {
     if (!active()) return;
@@ -458,7 +531,7 @@ export function createDialog(
         if (sameTab) {
           if (tab === "agents") startAgentReveal(previousAnswer?.report);
           else if (tab === "overview") startOverviewReveal(previousAnswer?.report);
-          else if (tab === "cost" || tab === "tokens") startChartReveal();
+          else if (tab === "cost" || tab === "tokens") startChartReveal(previousAnswer?.report);
         } else if (carry === undefined && !reveal.active) revealReport(140, true);
         else if (carry !== undefined && !reveal.active) revealReport(150);
         update();
@@ -625,7 +698,15 @@ export function createDialog(
         width >= WIDE
           ? ui.row({ ...layout, justify: "between", align: "center", wrap: true }, controls)
           : ui.col(layout, controls),
-        ...limits(screen, width, i18n, pick, view),
+        ...limits(
+          screen,
+          width,
+          i18n,
+          pick,
+          view,
+          snapshotReveal.progress,
+          snapshotReveal.fromSnapshot,
+        ),
       );
       return nodes;
     }
@@ -688,6 +769,7 @@ export function createDialog(
             day,
             detail,
             reveal: chartReveal.progress,
+            fromReport: chartReveal.fromReport,
             show,
             selectDay(date) {
               day = date;
@@ -707,6 +789,8 @@ export function createDialog(
             error: screen.state === "error",
             reveal: overviewReveal.progress,
             fromReport: overviewReveal.fromReport,
+            healthReveal: snapshotReveal.progress,
+            healthFrom: snapshotReveal.fromSnapshot,
             retry: () => screen.refresh(),
             open: (target) => ask(target),
           }),
@@ -801,10 +885,20 @@ export function createDialog(
       settleAgentReveal();
       settleChartReveal();
       settleOverviewReveal();
+      settleSnapshotReveal();
     },
     version: () => editors.version(),
     render(screen: Screen, width: number, i18n: RuneServices["I18n"], settings: () => void) {
       const value = currentTab();
+      const nextSnapshotKey = snapshotKey(screen.snapshot);
+      if (nextSnapshotKey !== trackedSnapshotKey) {
+        const prior = trackedSnapshot;
+        trackedSnapshotKey = nextSnapshotKey;
+        trackedSnapshot = screen.snapshot;
+        if (screen.snapshot && prior && (value === "limits" || value === "overview"))
+          startSnapshotReveal(prior);
+        else settleSnapshotReveal();
+      }
       const loading = dialog.state === "report" && dialog.request.state === "loading";
       const header = ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, [
         ui.row({ gap: 6, align: "center", grow: 1, wrap: true }, [

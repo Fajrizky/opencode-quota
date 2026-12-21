@@ -3,6 +3,7 @@ import type { UsageReport } from "../core/usage.js";
 import { t } from "../gui/i18n.js";
 import {
   cacheStats,
+  healthSummary,
   heatmap,
   overviewModel,
   providerTrends,
@@ -93,18 +94,44 @@ function healthRowView(row: HealthRow): RuneNode {
 }
 
 /** The quota-health card; undefined while the snapshot has no limit rows. */
-export function healthCard(health: HealthSummary | undefined, width = 0): RuneNode | undefined {
+export function healthCard(
+  health: HealthSummary | undefined,
+  width = 0,
+  reveal = 1,
+  fromHealth?: HealthSummary,
+): RuneNode | undefined {
   if (!health || !health.rows.length) return undefined;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
+  const oldRows = new Map((fromHealth?.rows ?? []).map((row) => [row.key, row]));
+  const view: HealthSummary =
+    fromHealth !== undefined && reveal < 1
+      ? {
+          ...health,
+          counts: Object.fromEntries(
+            (["critical", "at_risk", "error", "on_track", "unknown"] as const).map((status) => [
+              status,
+              Math.round(mix(fromHealth.counts[status], health.counts[status])),
+            ]),
+          ) as HealthSummary["counts"],
+          rows: health.rows.map((row) => {
+            const old = oldRows.get(row.key);
+            return old !== undefined && row.percent !== undefined && old.percent !== undefined
+              ? { ...row, percent: mix(old.percent, row.percent) }
+              : row;
+          }),
+        }
+      : health;
   const counts = (["critical", "at_risk", "error", "on_track", "unknown"] as const)
-    .filter((status) => health.counts[status] > 0)
+    .filter((status) => view.counts[status] > 0)
     .map((status) =>
-      ui.text(String(health.counts[status]) + " " + t("health.count." + status), {
+      ui.text(String(view.counts[status]) + " " + t("health.count." + status), {
         ...small,
         color: statusColor(status),
       }),
     );
-  const shown = health.rows.slice(0, 4);
-  const more = health.rows.length - shown.length;
+  const shown = view.rows.slice(0, 4);
+  const more = view.rows.length - shown.length;
   const wide = width >= 680;
   const warning =
     wide &&
@@ -319,6 +346,8 @@ export type OverviewProps = {
   error?: boolean;
   reveal?: number;
   fromReport?: UsageReport;
+  healthReveal?: number;
+  healthFrom?: QuotaSnapshot;
   retry?: () => void;
   open(tab: "limits" | "agents"): void;
 };
@@ -424,7 +453,11 @@ export function overview(props: OverviewProps): RuneNode[] {
     blending,
   );
   nodes.push(pair("overview.cards", [cost, tokens]));
-  const health = healthCard(model.health, width);
+  const previousHealth =
+    props.healthFrom !== undefined && (props.healthReveal ?? 1) < 1
+      ? healthSummary(props.healthFrom, nowMs, provider)
+      : undefined;
+  const health = healthCard(model.health, width, props.healthReveal ?? 1, previousHealth);
   if (health) nodes.push(health);
   nodes.push(
     pair("overview.rankings", [
@@ -456,6 +489,8 @@ export type HeatmapProps = {
   provider: string | undefined;
   width: number;
   day: string | undefined;
+  reveal?: number;
+  fromReport?: UsageReport;
   selectDay(date: string): void;
 };
 
@@ -463,9 +498,15 @@ const HEAT_OPACITY = [0, 0.22, 0.42, 0.68, 0.95] as const;
 
 /** The daily-activity heatmap card; one square per day, shaded by use against the busiest day. */
 export function heatmapCard(props: HeatmapProps): RuneNode[] {
-  const { report, mode, provider, width, day, selectDay } = props;
+  const { report, mode, provider, width, day, selectDay, reveal = 1, fromReport } = props;
   const { cells, max } = heatmap(report, mode, provider);
   if (!cells.length) return [];
+  const previousCells =
+    fromReport !== undefined && reveal < 1
+      ? new Map(heatmap(fromReport, mode, provider).cells.map((cell) => [cell.date, cell]))
+      : undefined;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
   const format = mode === "cost" ? formatUsd : formatCount;
   const perRow = Math.max(7, Math.floor((width - 26) / 17));
   const rows: RuneNode[] = [];
@@ -475,14 +516,25 @@ export function heatmapCard(props: HeatmapProps): RuneNode[] {
       ui.row(
         { key: "heat.row." + i, gap: 3, w: "full" },
         slice.map((cell) => {
-          const label = cell.date + " · " + format(cell.value);
+          const old = previousCells?.get(cell.date);
+          const value = old ? mix(old.value, cell.value) : cell.value;
+          const label = cell.date + " · " + format(value);
+          const opacity = old
+            ? mix(
+                old.level ? HEAT_OPACITY[old.level] : 1,
+                cell.level ? HEAT_OPACITY[cell.level] : 1,
+              )
+            : cell.level
+              ? HEAT_OPACITY[cell.level]
+              : 1;
+          const blue = cell.level > 0 || (old !== undefined && old.level > 0 && blend < 0.5);
           return ui.box({
             key: "heat." + cell.date,
             w: 14,
             h: 14,
             radius: 3,
-            fill: cell.level ? ui.hex("#5489ed") : "surface-2",
-            opacity: cell.level ? HEAT_OPACITY[cell.level] : 1,
+            fill: blue ? ui.hex("#5489ed") : "surface-2",
+            opacity,
             ...(day === cell.date ? { outline: "status-info", outlineWidth: 2 } : {}),
             hover: "surface-hover",
             hoverTransition: 0.12,
@@ -524,6 +576,8 @@ export type TrendsProps = {
   report: UsageReport;
   mode: UsageMode;
   provider: string | undefined;
+  reveal?: number;
+  fromReport?: UsageReport;
 };
 
 const SERIES = ["#5489ed", "#36b89a", "#eea640", "#ad81eb", "#eb728a", "#8196aa"] as const;
@@ -532,23 +586,42 @@ const seriesColor = (index: number) =>
 
 /** The provider-trends card: a compact sparkline and second-half vs first-half change per provider. */
 export function trendsCard(props: TrendsProps): RuneNode[] {
-  const { report, mode, provider } = props;
+  const { report, mode, provider, reveal = 1, fromReport } = props;
   const trends = providerTrends(report, mode, provider);
   if (!trends.length) return [];
+  const previousTrends =
+    fromReport !== undefined && reveal < 1
+      ? new Map(
+          providerTrends(fromReport, mode, provider).map((trend) => [trend.providerID, trend]),
+        )
+      : undefined;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
   const format = mode === "cost" ? formatUsd : formatCount;
   return [
     ui.col({ ...card, key: "usage.trends" }, [
       heading(t("usage.trends")),
       ...trends.map((trend) => {
-        const max = Math.max(1, ...trend.values);
-        const recent = trend.values.slice(-14);
-        const change =
+        const old = previousTrends?.get(trend.providerID);
+        const values = old
+          ? trend.values.map((value, index) => mix(old.values[index] ?? 0, value))
+          : trend.values;
+        const total = old ? mix(old.total, trend.total) : trend.total;
+        const trendChange =
           trend.change === undefined
+            ? undefined
+            : old?.change === undefined
+              ? trend.change
+              : mix(old.change, trend.change);
+        const max = Math.max(1, ...values);
+        const recent = values.slice(-14);
+        const change =
+          trendChange === undefined
             ? t("usage.trendNoComparison")
-            : trend.change > 0
-              ? t("usage.trendUp", { change: formatShare(trend.change) })
-              : trend.change < 0
-                ? t("usage.trendDown", { change: formatShare(-trend.change) })
+            : trendChange > 0
+              ? t("usage.trendUp", { change: formatShare(trendChange) })
+              : trendChange < 0
+                ? t("usage.trendDown", { change: formatShare(-trendChange) })
                 : t("usage.trendFlat");
         return ui.row(
           { key: "trend." + trend.providerID, w: "full", gap: 8, wrap: true, align: "center" },
@@ -575,7 +648,7 @@ export function trendsCard(props: TrendsProps): RuneNode[] {
                 }),
               ),
             ),
-            ui.text(change + " · " + format(trend.total), { ...body, tabular: true }),
+            ui.text(change + " · " + format(total), { ...body, tabular: true }),
           ],
         );
       }),
@@ -586,12 +659,53 @@ export function trendsCard(props: TrendsProps): RuneNode[] {
 export type CacheProps = {
   report: UsageReport;
   provider: string | undefined;
+  reveal?: number;
+  fromReport?: UsageReport;
 };
 
 /** The cache-efficiency card: hit rate, cached vs uncached input and savings without a pick. */
 export function cacheCard(props: CacheProps): RuneNode[] {
-  const { report, provider } = props;
-  const stats = cacheStats(report, provider);
+  const { report, provider, reveal = 1, fromReport } = props;
+  const currentStats = cacheStats(report, provider);
+  const oldStats =
+    fromReport !== undefined && reveal < 1 ? cacheStats(fromReport, provider) : undefined;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
+  const stats = oldStats
+    ? {
+        cachedInput: mix(oldStats.cachedInput, currentStats.cachedInput),
+        uncachedInput: mix(oldStats.uncachedInput, currentStats.uncachedInput),
+        ...(currentStats.savingsUsd === undefined
+          ? {}
+          : {
+              savingsUsd:
+                oldStats.savingsUsd === undefined
+                  ? currentStats.savingsUsd
+                  : mix(oldStats.savingsUsd, currentStats.savingsUsd),
+            }),
+        ...(currentStats.hit === undefined
+          ? {}
+          : {
+              hit: {
+                ...currentStats.hit,
+                share:
+                  oldStats.hit === undefined
+                    ? currentStats.hit.share
+                    : mix(oldStats.hit.share, currentStats.hit.share),
+                text:
+                  (oldStats.hit === undefined
+                    ? currentStats.hit.share
+                    : mix(oldStats.hit.share, currentStats.hit.share)) <= 0
+                    ? "0%"
+                    : Math.floor(
+                        (oldStats.hit === undefined
+                          ? currentStats.hit.share
+                          : mix(oldStats.hit.share, currentStats.hit.share)) * 100,
+                      ) + "%",
+              },
+            }),
+      }
+    : currentStats;
   if (!stats.hit && stats.savingsUsd === undefined) return [];
   return [
     ui.col({ ...card, key: "usage.cache" }, [

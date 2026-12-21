@@ -59,13 +59,17 @@ function cacheRead(cached: number, uncached: number): string {
   return input > 0 ? formatShare(cached / input) : "—";
 }
 
-function figures(key: string, items: ([string, string] | [string, string, number])[]): RuneNode {
+function figures(
+  key: string,
+  items: ([string, string] | [string, string, number])[],
+  blending = false,
+): RuneNode {
   return ui.row(
     { key, w: "full", gap: 16, wrap: true },
     items.map(([label, text, value]) =>
       ui.col({ key: "figure." + label, gap: 3 }, [
         ui.text(label, small),
-        value === undefined
+        value === undefined || blending
           ? ui.text(text, { size: 15, weight: "semibold", tabular: true })
           : metric(value, text, { size: 15, weight: "semibold", tabular: true }),
       ]),
@@ -223,11 +227,60 @@ export function agents(props: AgentsProps): RuneNode[] {
   if (report.agents === undefined) return [ui.text(t("agents.missing"), muted)];
   const groups = agentGroups(report, provider, mode);
   if (!groups.length) return [ui.text(t("agents.empty"), muted)];
-  const selected =
+  const previousGroups =
+    fromReport?.agents === undefined ? undefined : agentGroups(fromReport, provider, mode);
+  const previous = previousGroups?.length ? sumGroups(previousGroups) : undefined;
+  const blending = previous !== undefined && reveal < 1;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
+  const previousByAgent = new Map((previousGroups ?? []).map((group) => [group.agent, group]));
+  const blendRole = (from: AgentGroup["parent"], to: AgentGroup["parent"]) => ({
+    ...to,
+    costUsd: mix(from.costUsd, to.costUsd),
+    tokens: mix(from.tokens, to.tokens),
+    requests: mix(from.requests, to.requests),
+  });
+  const blendGroup = (group: AgentGroup, old: AgentGroup | undefined): AgentGroup => {
+    if (!blending || old === undefined) return group;
+    return {
+      ...group,
+      costUsd: mix(old.costUsd, group.costUsd),
+      tokens: mix(old.tokens, group.tokens),
+      cachedInput: mix(old.cachedInput, group.cachedInput),
+      uncachedInput: mix(old.uncachedInput, group.uncachedInput),
+      output: mix(old.output, group.output),
+      requests: mix(old.requests, group.requests),
+      unpricedTokens: mix(old.unpricedTokens, group.unpricedTokens),
+      costShare: mix(old.costShare, group.costShare),
+      tokenShare: mix(old.tokenShare, group.tokenShare),
+      parent: blendRole(old.parent, group.parent),
+      child: blendRole(old.child, group.child),
+    };
+  };
+  const selectedCurrent =
     detail === undefined ? undefined : groups.find((group) => group.agent === detail);
   const summaryLift = rise(reveal);
   const detailStyle = summaryLift > 0.05 ? { offset: { x: 0, y: summaryLift } } : {};
-  if (selected) {
+  if (selectedCurrent) {
+    const oldSelected = previousByAgent.get(selectedCurrent.agent);
+    const selected = blendGroup(selectedCurrent, oldSelected);
+    const oldRows = new Map((oldSelected?.rows ?? []).map((row) => [row.key, row]));
+    const displayRows = blending
+      ? selectedCurrent.rows.map((row) => {
+          const old = oldRows.get(row.key);
+          if (old === undefined) return row;
+          return {
+            ...row,
+            costUsd: mix(old.costUsd, row.costUsd),
+            tokens: mix(old.tokens, row.tokens),
+            cachedInput: mix(old.cachedInput, row.cachedInput),
+            uncachedInput: mix(old.uncachedInput, row.uncachedInput),
+            output: mix(old.output, row.output),
+            requests: mix(old.requests, row.requests),
+            unpricedTokens: mix(old.unpricedTokens, row.unpricedTokens),
+          };
+        })
+      : selectedCurrent.rows;
     const items: ([string, string] | [string, string, number])[] = [
       [t("model.cost"), formatUsd(selected.costUsd), selected.costUsd],
       [t("model.tokens"), formatTokens(selected.tokens), selected.tokens],
@@ -270,7 +323,7 @@ export function agents(props: AgentsProps): RuneNode[] {
             }),
             heading(t("agents.detail", { name: selected.agent })),
           ]),
-          figures("agents.figures", items),
+          figures("agents.figures", items, blending),
           ...(selected.unpricedTokens > 0
             ? [
                 ui.text(t("agents.unpriced", { tokens: formatTokens(selected.unpricedTokens) }), {
@@ -282,8 +335,8 @@ export function agents(props: AgentsProps): RuneNode[] {
             : []),
           ui.col({ key: "agents.models", w: "full", gap: 10 }, [
             heading(t("agents.models")),
-            ...(selected.rows.length
-              ? selected.rows.map((row) => modelRow(report, row, selected, width))
+            ...(displayRows.length
+              ? displayRows.map((row) => modelRow(report, row, selected, width))
               : [ui.text(t("agents.noModels"), muted)]),
           ]),
         ],
@@ -291,39 +344,7 @@ export function agents(props: AgentsProps): RuneNode[] {
     ];
   }
   const totals = sumGroups(groups);
-  const previousGroups =
-    fromReport?.agents === undefined ? undefined : agentGroups(fromReport, provider, mode);
-  const previous = previousGroups?.length ? sumGroups(previousGroups) : undefined;
-  const blending = previous !== undefined && reveal < 1;
-  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
-  const mix = (from: number, to: number) => from + (to - from) * blend;
-  const previousByAgent = new Map((previousGroups ?? []).map((group) => [group.agent, group]));
-  const blendRole = (from: AgentGroup["parent"], to: AgentGroup["parent"]) => ({
-    ...to,
-    costUsd: mix(from.costUsd, to.costUsd),
-    tokens: mix(from.tokens, to.tokens),
-    requests: mix(from.requests, to.requests),
-  });
-  const displayGroups = blending
-    ? groups.map((group): AgentGroup => {
-        const old = previousByAgent.get(group.agent);
-        if (!old) return group;
-        return {
-          ...group,
-          costUsd: mix(old.costUsd, group.costUsd),
-          tokens: mix(old.tokens, group.tokens),
-          cachedInput: mix(old.cachedInput, group.cachedInput),
-          uncachedInput: mix(old.uncachedInput, group.uncachedInput),
-          output: mix(old.output, group.output),
-          requests: mix(old.requests, group.requests),
-          unpricedTokens: mix(old.unpricedTokens, group.unpricedTokens),
-          costShare: mix(old.costShare, group.costShare),
-          tokenShare: mix(old.tokenShare, group.tokenShare),
-          parent: blendRole(old.parent, group.parent),
-          child: blendRole(old.child, group.child),
-        };
-      })
-    : groups;
+  const displayGroups = groups.map((group) => blendGroup(group, previousByAgent.get(group.agent)));
   const readShare = (cached: number, uncached: number) =>
     cached + uncached > 0 ? cached / (cached + uncached) : undefined;
   const blended = blending

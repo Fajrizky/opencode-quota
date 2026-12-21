@@ -35,6 +35,7 @@ type ReportProps = {
   day?: string;
   detail: Detail;
   reveal?: number;
+  fromReport?: UsageReport;
   selectDay(day: string): void;
   show(detail: Detail): void;
 };
@@ -61,13 +62,13 @@ const card = {
   gap: 10,
 } as const;
 
-function figures(items: ([string, string] | [string, string, number])[]) {
+function figures(items: ([string, string] | [string, string, number])[], blending = false) {
   return ui.row(
     { ...card, wrap: true, gap: 16 },
     items.map(([label, text, value]) =>
       ui.col({ grow: 1, gap: 3 }, [
         ui.text(label, muted),
-        value === undefined
+        value === undefined || blending
           ? ui.text(text, { size: 16, weight: "semibold", tabular: true })
           : metric(value, text, { size: 16, weight: "semibold", tabular: true }),
       ]),
@@ -223,8 +224,37 @@ function daily(chart: ChartData, { day, mode, width, selectDay, reveal = 1 }: Re
 }
 
 function breakdown(props: ReportProps, by: UsageBreakdown) {
-  const { report, provider, mode, width, show } = props;
+  const { report, provider, mode, width, show, reveal = 1, fromReport } = props;
   const rows = breakdownRows(report, mode, by, provider).slice(0, 40);
+  const previousRows =
+    fromReport !== undefined && reveal < 1
+      ? new Map(breakdownRows(fromReport, mode, by, provider).map((row) => [row.key, row]))
+      : undefined;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
+  const shownRows = rows.map((row) => {
+    const old = previousRows?.get(row.key);
+    if (!old) return row;
+    const cache =
+      row.cache && old.cache
+        ? {
+            ...row.cache,
+            share: mix(old.cache.share, row.cache.share),
+            text:
+              mix(old.cache.share, row.cache.share) <= 0
+                ? "0%"
+                : Math.floor(mix(old.cache.share, row.cache.share) * 100) + "%",
+          }
+        : row.cache;
+    return {
+      ...row,
+      value: mix(old.value, row.value),
+      costUsd: mix(old.costUsd, row.costUsd),
+      tokens: mix(old.tokens, row.tokens),
+      share: mix(old.share, row.share),
+      ...(cache === undefined ? {} : { cache }),
+    };
+  });
   const choices: UsageBreakdown[] = ["model", "provider", "day"];
   return ui.col({ gap: 10, w: "full" }, [
     ui.row({ align: "center", gap: 6, wrap: true }, [
@@ -238,7 +268,7 @@ function breakdown(props: ReportProps, by: UsageBreakdown) {
         }),
       ),
     ]),
-    ...rows.map((row) => {
+    ...shownRows.map((row) => {
       const value = mode === "cost" && !row.priced ? "—" : amount(mode)(row.value);
       const other =
         mode === "cost" ? formatTokens(row.tokens) : row.priced ? formatUsd(row.costUsd) : "—";
@@ -299,9 +329,58 @@ function breakdown(props: ReportProps, by: UsageBreakdown) {
 }
 
 export function usage(props: ReportProps): RuneNode[] {
-  const { report, mode, detail, provider, width, show } = props;
-  const view = usageView(report, mode, provider);
-  if (!view.tokens.processed && !view.requests) return [ui.text(t("usage.empty"), muted)];
+  const { report, mode, detail, provider, width, show, reveal = 1, fromReport } = props;
+  const currentView = usageView(report, mode, provider);
+  if (!currentView.tokens.processed && !currentView.requests)
+    return [ui.text(t("usage.empty"), muted)];
+  const previousView =
+    fromReport !== undefined && reveal < 1 ? usageView(fromReport, mode, provider) : undefined;
+  const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+  const mix = (from: number, to: number) => from + (to - from) * blend;
+  const blending = previousView !== undefined;
+  const view = previousView
+    ? {
+        ...currentView,
+        total: mix(previousView.total, currentView.total),
+        costUsd: mix(previousView.costUsd, currentView.costUsd),
+        sessions: mix(previousView.sessions, currentView.sessions),
+        requests: mix(previousView.requests, currentView.requests),
+        providers: currentView.providers.map((row) => {
+          const old = previousView.providers.find((item) => item.providerID === row.providerID);
+          return old
+            ? {
+                ...row,
+                costUsd: mix(old.costUsd, row.costUsd),
+                tokens: mix(old.tokens, row.tokens),
+                share: mix(old.share, row.share),
+                sessions: mix(old.sessions, row.sessions),
+                unpricedTokens: mix(old.unpricedTokens, row.unpricedTokens),
+              }
+            : row;
+        }),
+        tokens: {
+          processed: mix(previousView.tokens.processed, currentView.tokens.processed),
+          cachedInput: mix(previousView.tokens.cachedInput, currentView.tokens.cachedInput),
+          uncachedInput: mix(previousView.tokens.uncachedInput, currentView.tokens.uncachedInput),
+          output: mix(previousView.tokens.output, currentView.tokens.output),
+        },
+        byType: {
+          input: mix(previousView.byType.input, currentView.byType.input),
+          cacheRead: mix(previousView.byType.cacheRead, currentView.byType.cacheRead),
+          cacheWrite: mix(previousView.byType.cacheWrite, currentView.byType.cacheWrite),
+          output: mix(previousView.byType.output, currentView.byType.output),
+        },
+        ...(currentView.cacheSavingsUsd === undefined
+          ? {}
+          : {
+              cacheSavingsUsd:
+                previousView.cacheSavingsUsd === undefined
+                  ? currentView.cacheSavingsUsd
+                  : mix(previousView.cacheSavingsUsd, currentView.cacheSavingsUsd),
+            }),
+        unpricedShare: mix(previousView.unpricedShare, currentView.unpricedShare),
+      }
+    : currentView;
   const selected =
     detail.state === "model" ? modelDetail(report, mode, detail.key, provider) : undefined;
   if (selected) {
@@ -355,15 +434,17 @@ export function usage(props: ReportProps): RuneNode[] {
     ui.col(card, [
       heading(t(cost ? "usage.totalCost" : "usage.totalTokens")),
       ui.row({ gap: 12, align: "center", wrap: true }, [
-        metric(view.total, amount(mode)(view.total), {
-          size: 26,
-          tabular: true,
-          weight: "semibold",
-        }),
+        blending
+          ? ui.text(amount(mode)(view.total), { size: 26, tabular: true, weight: "semibold" })
+          : metric(view.total, amount(mode)(view.total), {
+              size: 26,
+              tabular: true,
+              weight: "semibold",
+            }),
         ui.text(t(cost ? "usage.apiEstimate" : "usage.processed"), muted),
         ui.text(
           t(view.sessions === 1 ? "usage.sessions.one" : "usage.sessions.other", {
-            count: view.sessions,
+            count: Math.round(view.sessions),
           }),
           muted,
         ),
@@ -383,7 +464,7 @@ export function usage(props: ReportProps): RuneNode[] {
         })),
       ),
     ]),
-    ...(view.unpricedShare > 0
+    ...(currentView.unpricedShare > 0
       ? [
           ui.text(t("usage.unpriced", { share: formatShare(view.unpricedShare) }), {
             ...body,
@@ -399,11 +480,13 @@ export function usage(props: ReportProps): RuneNode[] {
       provider,
       width,
       day: props.day,
+      reveal,
+      fromReport,
       selectDay: props.selectDay,
     }),
-    ...trendsCard({ report, mode, provider }),
-    figures(stats),
-    ...cacheCard({ report, provider }),
+    ...trendsCard({ report, mode, provider, reveal, fromReport }),
+    figures(stats, blending),
+    ...cacheCard({ report, provider, reveal, fromReport }),
     byType(view.byType, mode, width),
     breakdown(props, detail.state === "summary" ? detail.by : "model"),
   ];

@@ -1,3 +1,4 @@
+import type { QuotaSnapshot } from "../core/types.js";
 import { en, t } from "../gui/i18n.js";
 import { healthSummary, type HealthStatus } from "../gui/insights-model.js";
 import {
@@ -8,7 +9,7 @@ import {
   type LimitCard,
 } from "../gui/limits-model.js";
 import type { SurfaceSettings } from "../settings/display.js";
-import { percentText } from "../view/format.js";
+import { formatTokens, percentText } from "../view/format.js";
 import type { RuneNode, RuneServices } from "./host-types.js";
 import { grid, quotaRow, quotaTable, track } from "./rows.js";
 import type { Screen } from "./surfaces.js";
@@ -194,6 +195,8 @@ export function limits(
   i18n: RuneServices["I18n"],
   provider?: string,
   view?: LimitsView,
+  reveal = 1,
+  fromSnapshot?: QuotaSnapshot,
 ) {
   const { snapshot, settings } = screen;
   const content: RuneNode[] = [];
@@ -218,7 +221,20 @@ export function limits(
     );
   if (snapshot) {
     const display = displayOf(snapshot, screen.preferences.draft()?.saved() ? settings : undefined);
-    const totals = sessionStrip(snapshot, display.words);
+    const mixing = fromSnapshot !== undefined && reveal < 1;
+    const blend = 1 - Math.pow(1 - Math.max(0, Math.min(1, reveal)), 3);
+    const mix = (from: number, to: number) => from + (to - from) * blend;
+    let totals = sessionStrip(snapshot, display.words);
+    if (mixing && totals && fromSnapshot.sessionTokens && snapshot.sessionTokens) {
+      const oldTokens = fromSnapshot.sessionTokens;
+      const newTokens = snapshot.sessionTokens;
+      totals = {
+        ...totals,
+        input: formatTokens(Math.round(mix(oldTokens.input, newTokens.input))),
+        cached: formatTokens(Math.round(mix(oldTokens.cachedInput, newTokens.cachedInput))),
+        output: formatTokens(Math.round(mix(oldTokens.output, newTokens.output))),
+      };
+    }
     if (totals)
       content.push(
         ui.row({ ...raised, w: "full", py: 8, gap: 16, wrap: true }, [
@@ -232,7 +248,33 @@ export function limits(
         ]),
       );
     const now = Date.now();
-    const cards = limitCards(snapshot, display, now, provider);
+    let cards = limitCards(snapshot, display, now, provider);
+    if (mixing) {
+      const previousCards = limitCards(fromSnapshot, displayOf(fromSnapshot), now, provider);
+      const previousMap = new Map(previousCards.map((card) => [card.id, card]));
+      cards = cards.map((card) => {
+        const oldCard = previousMap.get(card.id);
+        if (oldCard === undefined) return card;
+        const oldRows = new Map(oldCard.rows.map((row) => [row.id, row]));
+        return {
+          ...card,
+          rows: card.rows.map((row) => {
+            const oldRow = oldRows.get(row.id);
+            if (oldRow === undefined || row.percent === undefined || oldRow.percent === undefined)
+              return row;
+            const percent = mix(oldRow.percent, row.percent);
+            return {
+              ...row,
+              percent,
+              value: row.value.replace(/^(\d+)%/u, Math.round(percent) + "%"),
+              ...(oldRow.evenLeft !== undefined && row.evenLeft !== undefined
+                ? { evenLeft: mix(oldRow.evenLeft, row.evenLeft) }
+                : {}),
+            };
+          }),
+        };
+      });
+    }
     if (view) {
       const rank = new Map(cards.map((card, index) => [card.id, index]));
       cards.sort((a, b) => {

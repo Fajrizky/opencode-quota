@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   answer,
+  changed,
   first,
   host,
   keyed,
@@ -292,6 +293,9 @@ describe("Rune usage dialog", () => {
     report.totals.sessions = 6;
     h.call("usage").reply({ report });
     await settle();
+    expect(text(h.status())).toContain("5 sessions");
+    expect(text(h.status())).not.toContain("6 sessions");
+    await vi.advanceTimersByTimeAsync(500);
     expect(text(h.status())).toContain("6 sessions");
     expect(text(h.status())).not.toContain("5 sessions");
     expect(keyed(h.status(), "view.report").key).toBe("view.report");
@@ -321,6 +325,8 @@ describe("Rune usage dialog", () => {
     fresh.totals.sessions = 14;
     latest.reply({ report: fresh });
     await settle();
+    expect(text(h.status())).not.toContain("14 sessions");
+    await vi.advanceTimersByTimeAsync(500);
     expect(text(h.status())).toContain("14 sessions");
     expect(keyed(h.status(), "view.report").offset).toBeUndefined();
     expect(keyed(h.status(), "view.report").opacity).toBeUndefined();
@@ -640,6 +646,44 @@ describe("Rune usage dialog", () => {
     expect(summary()).not.toContain("$8.00");
     h.dispose();
   });
+  it("interpolates Agent detail figures and model rows across a Period change", async () => {
+    const h = await loaded(withAgents());
+    keyed(h.status(), "view.agents").onPress!();
+    h.call("usage").reply({ report: withAgents() });
+    await settle();
+    await vi.advanceTimersByTimeAsync(400);
+    keyed(h.status(), "agent.build").onPress!();
+    const detail = () => text(keyed(h.status(), "agents.detail"));
+    expect(detail()).toContain("$4.00");
+    expect(detail()).toContain("$3.00");
+    const doubled = withAgents();
+    doubled.agents = doubled.agents!.map((row) => ({
+      ...row,
+      tokens: {
+        processed: row.tokens.processed * 2,
+        cachedInput: row.tokens.cachedInput * 2,
+        uncachedInput: row.tokens.uncachedInput * 2,
+        output: row.tokens.output * 2,
+      },
+      costUsd: row.costUsd * 2,
+    }));
+    keyed(h.status(), "range.30d").onPress!();
+    h.call("usage").reply({ report: doubled });
+    await settle();
+    expect(detail()).toContain("$4.00");
+    expect(detail()).toContain("$3.00");
+    expect(detail()).not.toContain("$8.00");
+    await vi.advanceTimersByTimeAsync(96);
+    expect(detail()).not.toContain("$4.00");
+    expect(detail()).not.toContain("$8.00");
+    expect(detail()).not.toContain("$3.00");
+    expect(detail()).not.toContain("$6.00");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(detail()).toContain("$8.00");
+    expect(detail()).toContain("$6.00");
+    expect(detail()).not.toContain("$4.00");
+    h.dispose();
+  });
   it("staggers the Agents summary and ranking rows upward after a Period change without dimming", async () => {
     const h = await loaded(withAgents());
     keyed(h.status(), "view.agents").onPress!();
@@ -751,6 +795,116 @@ describe("Rune usage dialog", () => {
     expect(text(h.status())).not.toContain("Details for build");
     expect(text(h.status())).toContain("Agent ranking");
     expect(keyed(h.status(), "agent.plan")).toBeDefined();
+    h.dispose();
+  });
+  it("animates Limits percentages and bars when a fresh snapshot arrives", async () => {
+    const h = await loaded();
+    keyed(h.status(), "view.limits").onPress!();
+    await settle();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(text(h.status())).toContain("74% left");
+    const updated = answer("OpenAI", 2);
+    updated.providers[0].rows[0].percentRemaining = 30;
+    h.emit(changed, { snapshot: updated }, { directory: "/one" });
+    expect(text(h.status())).toContain("74% left");
+    await vi.advanceTimersByTimeAsync(96);
+    const mid = text(h.status());
+    expect(mid).not.toContain("74% left");
+    expect(mid).not.toContain("30% left");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(text(h.status())).toContain("30% left");
+    h.dispose();
+  });
+  it("animates Overview quota-health percentages when a fresh snapshot arrives", async () => {
+    const h = await loaded();
+    keyed(h.status(), "view.overview").onPress!();
+    h.call("usage").reply({ report: REPORT });
+    await settle();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(text(h.status())).toContain("74% left");
+    const updated = answer("OpenAI", 2);
+    updated.providers[0].rows[0].percentRemaining = 30;
+    h.emit(changed, { snapshot: updated }, { directory: "/one" });
+    expect(text(h.status())).toContain("74% left");
+    await vi.advanceTimersByTimeAsync(120);
+    expect(text(h.status())).not.toContain("74% left");
+    expect(text(h.status())).not.toContain("30% left");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(text(h.status())).toContain("30% left");
+    h.dispose();
+  });
+  it("interpolates Cost totals, analytics cards, heatmap labels and breakdown rows on Period change", async () => {
+    const h = await loaded();
+    await vi.advanceTimersByTimeAsync(200);
+    const doubled = structuredClone(REPORT);
+    for (const model of doubled.models) {
+      model.costUsd *= 2;
+      model.tokens *= 2;
+      model.unpricedTokens *= 2;
+      model.days = model.days.map((day) => ({
+        ...day,
+        costUsd: day.costUsd * 2,
+        tokens: day.tokens * 2,
+      }));
+      for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
+        model.tokensByType[key] *= 2;
+        model.costByType[key] *= 2;
+      }
+    }
+    doubled.providers = doubled.providers.map((provider) => ({
+      ...provider,
+      costUsd: provider.costUsd * 2,
+      tokens: provider.tokens * 2,
+      unpricedTokens: provider.unpricedTokens * 2,
+    }));
+    doubled.days = doubled.days.map((day) => ({
+      ...day,
+      costUsd: day.costUsd * 2,
+      tokens: day.tokens * 2,
+    }));
+    doubled.totals.costUsd *= 2;
+    doubled.totals.cacheSavingsUsd *= 2;
+    doubled.totals.unpricedTokens *= 2;
+    for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
+      doubled.totals.tokensByType[key] *= 2;
+      doubled.totals.costByType[key] *= 2;
+    }
+    doubled.totals.tokens.processed *= 2;
+    doubled.totals.tokens.cachedInput *= 2;
+    doubled.totals.tokens.uncachedInput *= 2;
+    doubled.totals.tokens.output *= 2;
+    const total = () =>
+      nodes(h.status()).find((node) => node.text === "$8.00" || node.text === "$16.00");
+    const cache = () => text(keyed(h.status(), "usage.cache"));
+    const trends = () => text(keyed(h.status(), "usage.trends"));
+    const row = () => text(keyed(h.status(), "breakdown.openai\nsol"));
+    const heat = () => nodes(h.status()).find((node) => node.key === "heat.2026-10-27")?.help ?? "";
+    expect(total()?.text).toBe("$8.00");
+    const cacheBefore = cache();
+    const trendsBefore = trends();
+    const rowBefore = row();
+    const heatBefore = heat();
+    keyed(h.status(), "range.30d").onPress!();
+    h.call("usage").reply({ report: doubled });
+    await settle();
+    expect(total()?.text).toBe("$8.00");
+    expect(cache()).toBe(cacheBefore);
+    expect(trends()).toBe(trendsBefore);
+    expect(row()).toBe(rowBefore);
+    expect(heat()).toBe(heatBefore);
+    await vi.advanceTimersByTimeAsync(128);
+    expect(total()?.text).not.toBe("$8.00");
+    expect(total()?.text).not.toBe("$16.00");
+    expect(cache()).not.toBe(cacheBefore);
+    expect(trends()).not.toBe(trendsBefore);
+    expect(row()).not.toBe(rowBefore);
+    expect(heat()).not.toBe(heatBefore);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(total()?.text).toBe("$16.00");
+    expect(cache()).not.toBe(cacheBefore);
+    expect(trends()).not.toBe(trendsBefore);
+    expect(row()).not.toBe(rowBefore);
+    expect(heat()).not.toBe(heatBefore);
     h.dispose();
   });
   it("adds the daily heatmap, provider trends and cache efficiency to Cost with selectable days", async () => {
